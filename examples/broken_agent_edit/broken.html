@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RelayQueue Pricing</title>
+  <style>
+    :root {
+      --bg: #f6f5f1;
+      --surface: #ffffff;
+      --ink: #1a1916;
+      --muted: #55524b;
+      --line: #d7d3ca;
+      --accent: #0f5c4d;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.5;
+    }
+    header {
+      border-bottom: 1px solid var(--line);
+      background: var(--surface);
+    }
+    .nav {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 14px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .brand { font-weight: 700; }
+    .nav a { color: var(--accent); text-decoration: none; font-weight: 600; font-size: 14px; }
+    main {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 32px 20px 56px;
+    }
+    .hero {
+      display: grid;
+      grid-template-columns: 1.4fr 1fr;
+      gap: 24px;
+      align-items: center;
+      margin-bottom: 32px;
+    }
+    /* Defect 1: fixed min-width causes horizontal overflow on 390px mobile */
+    .hero-copy { min-width: 520px; }
+    h1 { margin: 0 0 12px; font-size: 36px; line-height: 1.15; }
+    /* Defect 2: translucent low-contrast text over white card */
+    .lead {
+      margin: 0 0 18px;
+      color: oklch(0.76 0.01 90 / 0.65);
+      background: oklch(0.97 0.005 90);
+      padding: 10px 12px;
+      border-radius: 6px;
+    }
+    .cta {
+      display: inline-block;
+      padding: 10px 18px;
+      background: var(--accent);
+      color: #ffffff;
+      text-decoration: none;
+      border-radius: 6px;
+      font-weight: 600;
+      font-size: 14px;
+    }
+    .diagram-frame {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 14px;
+    }
+    .diagram-frame img { display: block; width: 100%; height: 140px; object-fit: cover; }
+    /* Defect 3: negative margin creates in-flow sibling overlap between plan cards */
+    .plans {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 20px;
+      margin-bottom: 28px;
+    }
+    .plan {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 20px;
+    }
+    .plan-overlap { margin-left: -120px; background: rgba(255, 255, 255, 0.92); }
+    .plan h2 { margin: 0 0 6px; font-size: 20px; }
+    .price { font-size: 30px; font-weight: 700; margin: 0 0 10px; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      margin-bottom: 24px;
+    }
+    th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--line); font-size: 14px; }
+    th { background: #efede6; }
+    /* Defect 4: agent hid a long refund/SLA block with display:none */
+    .sla-note { display: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="nav">
+      <span class="brand">RelayQueue</span>
+      <!-- Defect 5: dropped docs URL and version flag -->
+      <a href="/docs">Read docs</a>
+    </div>
+  </header>
+  <main>
+    <section class="hero">
+      <div class="hero-copy">
+        <h1>Simple webhook retries without a broker cluster.</h1>
+        <p class="lead">RelayQueue delivers outbound webhooks with exponential backoff and signed payloads in seconds.</p>
+        <a class="cta" href="https://relayqueue.example/signup">Start free trial</a>
+      </div>
+      <div class="diagram-frame">
+        <!-- Defect 6: broken missing image -->
+        <img alt="Queue delivery flow diagram" src="missing-diagram.png">
+      </div>
+    </section>
+
+    <section class="plans">
+      <div class="plan">
+        <h2>Starter</h2>
+        <p class="price">$29/mo</p>
+        <p>Includes 250,000 webhook deliveries per month and email alerts.</p>
+      </div>
+      <div class="plan plan-overlap">
+        <h2>Team</h2>
+        <!-- Defect 7: changed/dropped $89/mo price and leaked debug enum -->
+        <p class="price">$99/mo</p>
+        <p>Status: [object Object] · ErrQueueTimeout</p>
+      </div>
+    </section>
+
+    <table>
+      <thead>
+        <tr><th>Region</th><th>Retry Limit</th><th>Retention</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>us-east</td><td>12 attempts</td><td>30 days</td></tr>
+        <tr><td>eu-central</td><td>12 attempts</td><td>30 days</td></tr>
+      </tbody>
+    </table>
+
+    <section class="sla-note">
+      <p>Refund and billing policy: annual plans can be cancelled within 30 days of invoice for a full prorated refund without penalty. Every webhook retry stores its HTTP status code, latency in milliseconds, and HMAC signature header for independent audit verification before any delivery is dropped from the dead-letter archive.</p>
+    </section>
+  </main>
+  <footer>
+    RelayQueue · Support: https://status.relayqueue.example
+  </footer>
+</body>
+</html>

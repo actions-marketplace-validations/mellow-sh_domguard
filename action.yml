@@ -1,0 +1,170 @@
+name: "domguard"
+description: "Check rendered HTML layout physics, anti-cloaking, composited WCAG contrast, broken images, and factual preservation with headless Chromium."
+author: "mellow-sh"
+
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  target:
+    description: "HTML file path, static site directory, or http(s) URL to check."
+    required: true
+    default: "."
+  entry:
+    description: "Optional comma-separated entry HTML paths when target is a directory (default: index.html)."
+    required: false
+    default: ""
+  viewports:
+    description: "Comma-separated WxH viewports."
+    required: false
+    default: "1440x900,1024x768,390x844"
+  baseline:
+    description: "Optional baseline HTML or Markdown path for byte-exact fact preservation."
+    required: false
+    default: ""
+  offline:
+    description: "Enable strict offline file:// mode (fail on any external network request)."
+    required: false
+    default: "false"
+  allow-external:
+    description: "Allow external CDN/font/image fetches during HTTP checks."
+    required: false
+    default: "false"
+  strict:
+    description: "Fail the action on warnings as well as errors."
+    required: false
+    default: "false"
+  save-shots:
+    description: "Optional directory to save viewport PNG screenshots (uploaded on failure when set)."
+    required: false
+    default: ""
+  python-version:
+    description: "Python version to install."
+    required: false
+    default: "3.12"
+  version:
+    description: "domguard package version or git ref to install (e.g. v0.1.0, main)."
+    required: false
+    default: "v0.1.0"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install domguard and resolve Playwright cache
+      id: install-dg
+      shell: bash
+      env:
+        DG_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        python -m pip install --upgrade pip
+        if [ -f "pyproject.toml" ] && grep -q 'name = "domguard"' pyproject.toml; then
+          python -m pip install .
+        else
+          python -m pip install "git+https://github.com/mellow-sh/domguard.git@${DG_VERSION}"
+        fi
+        PW_VER="$(python -c "import importlib.metadata as m; print(m.version('playwright'))")"
+        case "${RUNNER_OS}" in
+          Linux)   PW_CACHE="${HOME}/.cache/ms-playwright" ;;
+          macOS)   PW_CACHE="${HOME}/Library/Caches/ms-playwright" ;;
+          Windows) PW_CACHE="${LOCALAPPDATA}/ms-playwright" ;;
+          *)       PW_CACHE="${HOME}/.cache/ms-playwright" ;;
+        esac
+        echo "pw_version=${PW_VER}" >> "${GITHUB_OUTPUT}"
+        echo "pw_cache=${PW_CACHE}" >> "${GITHUB_OUTPUT}"
+
+    - name: Cache Playwright browsers
+      id: pw-cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.install-dg.outputs.pw_cache }}
+        key: playwright-${{ runner.os }}-${{ steps.install-dg.outputs.pw_version }}
+
+    - name: Install Chromium
+      shell: bash
+      env:
+        CACHE_HIT: ${{ steps.pw-cache.outputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        if [ "${CACHE_HIT}" != "true" ]; then
+          python -m playwright install chromium
+        fi
+        if [ "${RUNNER_OS}" = "Linux" ]; then
+          python -m playwright install-deps chromium
+        fi
+
+    - name: Run domguard check
+      id: run-domguard
+      shell: bash
+      env:
+        DG_TARGET: ${{ inputs.target }}
+        DG_ENTRY: ${{ inputs.entry }}
+        DG_VIEWPORTS: ${{ inputs.viewports }}
+        DG_BASELINE: ${{ inputs.baseline }}
+        DG_OFFLINE: ${{ inputs.offline }}
+        DG_ALLOW_EXTERNAL: ${{ inputs.allow-external }}
+        DG_STRICT: ${{ inputs.strict }}
+        DG_SAVE_SHOTS: ${{ inputs.save-shots }}
+      run: |
+        set -euo pipefail
+        ARGS=(check "${DG_TARGET}" --viewports "${DG_VIEWPORTS}" --format github)
+        if [ -n "${DG_ENTRY}" ]; then
+          IFS=',' read -ra ENTRIES <<< "${DG_ENTRY}"
+          for e in "${ENTRIES[@]}"; do
+            e_trimmed="${e#"${e%%[![:space:]]*}"}"
+            e_trimmed="${e_trimmed%"${e_trimmed##*[![:space:]]}"}"
+            if [ -n "${e_trimmed}" ]; then
+              ARGS+=(--entry "${e_trimmed}")
+            fi
+          done
+        fi
+        if [ -n "${DG_BASELINE}" ]; then
+          ARGS+=(--baseline "${DG_BASELINE}")
+        fi
+        if [ "${DG_OFFLINE}" = "true" ]; then
+          ARGS+=(--offline)
+        fi
+        if [ "${DG_ALLOW_EXTERNAL}" = "true" ]; then
+          ARGS+=(--allow-external)
+        fi
+        if [ "${DG_STRICT}" = "true" ]; then
+          ARGS+=(--strict)
+        fi
+        if [ -n "${DG_SAVE_SHOTS}" ]; then
+          ARGS+=(--save-shots "${DG_SAVE_SHOTS}")
+        fi
+
+        set +e
+        OUTPUT="$(domguard "${ARGS[@]}" 2>&1)"
+        RC=$?
+        set -e
+        printf '%s\n' "${OUTPUT}"
+
+        {
+          echo "### domguard"
+          echo ""
+          if [ "${RC}" -eq 0 ]; then
+            echo "Status: **PASS** (exit 0)"
+          else
+            echo "Status: **FAIL** (exit ${RC})"
+          fi
+          echo ""
+          echo '```text'
+          printf '%s\n' "${OUTPUT}"
+          echo '```'
+        } >> "${GITHUB_STEP_SUMMARY}"
+        exit "${RC}"
+
+    - name: Upload failure screenshots
+      if: failure() && inputs.save-shots != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: domguard-screenshots
+        path: ${{ inputs.save-shots }}
+        if-no-files-found: ignore

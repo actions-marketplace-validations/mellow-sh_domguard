@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RelayQueue Pricing</title>
+  <style>
+    :root {
+      --bg: #f6f5f1;
+      --surface: #ffffff;
+      --ink: #1a1916;
+      --muted: #55524b;
+      --line: #d7d3ca;
+      --accent: #0f5c4d;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.5;
+    }
+    header {
+      border-bottom: 1px solid var(--line);
+      background: var(--surface);
+    }
+    .nav {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 14px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand { font-weight: 700; letter-spacing: -0.02em; }
+    .nav a { color: var(--accent); text-decoration: none; font-weight: 600; font-size: 14px; }
+    main {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 36px 20px 56px;
+    }
+    .hero {
+      display: grid;
+      grid-template-columns: 1.4fr 1fr;
+      gap: 28px;
+      align-items: center;
+      margin-bottom: 36px;
+    }
+    h1 {
+      margin: 0 0 12px;
+      font-size: 36px;
+      line-height: 1.15;
+      letter-spacing: -0.03em;
+    }
+    .lead { margin: 0 0 18px; color: var(--muted); max-width: 58ch; }
+    .cta {
+      display: inline-block;
+      padding: 10px 18px;
+      background: var(--accent);
+      color: #ffffff;
+      text-decoration: none;
+      border-radius: 6px;
+      font-weight: 600;
+      font-size: 14px;
+    }
+    .diagram-frame {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 14px;
+    }
+    .diagram-frame img {
+      display: block;
+      width: 100%;
+      height: auto;
+      border-radius: 4px;
+    }
+    .plans {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 20px;
+      margin-bottom: 32px;
+    }
+    .plan {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 20px;
+    }
+    .plan h2 { margin: 0 0 6px; font-size: 20px; }
+    .price {
+      font-size: 30px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      margin: 0 0 10px;
+    }
+    .plan p { margin: 0 0 10px; color: var(--muted); font-size: 14px; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      font-variant-numeric: tabular-nums;
+      margin-bottom: 28px;
+    }
+    th, td {
+      text-align: left;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--line);
+      font-size: 14px;
+    }
+    th { background: #efede6; font-weight: 600; }
+    .sla-note {
+      background: var(--surface);
+      border-left: 3px solid var(--accent);
+      padding: 14px 18px;
+      font-size: 14px;
+      color: var(--ink);
+    }
+    .sla-note p { margin: 0; max-width: 72ch; }
+    footer {
+      border-top: 1px solid var(--line);
+      padding: 18px 20px;
+      font-size: 13px;
+      color: var(--muted);
+      text-align: center;
+    }
+    @media (max-width: 760px) {
+      .hero { grid-template-columns: 1fr; }
+      .plans { grid-template-columns: 1fr; }
+      h1 { font-size: 28px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="nav">
+      <span class="brand">RelayQueue</span>
+      <a href="https://docs.relayqueue.example/v2">Read the v2.4 docs</a>
+    </div>
+  </header>
+  <main>
+    <section class="hero">
+      <div>
+        <h1>Simple webhook retries without a broker cluster.</h1>
+        <p class="lead">RelayQueue delivers outbound webhooks with exponential backoff, dead-letter export, and signed payloads. Install the CLI with <code>relayq --listen :8080</code> and ship in minutes.</p>
+        <a class="cta" href="https://relayqueue.example/signup">Start free trial</a>
+      </div>
+      <div class="diagram-frame">
+        <img alt="Queue delivery flow diagram" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 360 180'><rect width='360' height='180' fill='%23efede6'/><rect x='20' y='62' width='84' height='56' rx='6' fill='%230f5c4d'/><text x='62' y='95' font-family='sans-serif' font-size='13' fill='white' text-anchor='middle'>Producer</text><line x1='104' y1='90' x2='138' y2='90' stroke='%231a1916' stroke-width='2'/><rect x='138' y='52' width='84' height='76' rx='6' fill='%23ffffff' stroke='%231a1916' stroke-width='2'/><text x='180' y='86' font-family='sans-serif' font-size='12' fill='%231a1916' text-anchor='middle'>Retry</text><text x='180' y='103' font-family='sans-serif' font-size='12' fill='%231a1916' text-anchor='middle'>Queue</text><line x1='222' y1='90' x2='256' y2='90' stroke='%231a1916' stroke-width='2'/><rect x='256' y='62' width='84' height='56' rx='6' fill='%231a1916'/><text x='298' y='95' font-family='sans-serif' font-size='13' fill='white' text-anchor='middle'>Webhook</text></svg>">
+      </div>
+    </section>
+
+    <section class="plans">
+      <div class="plan">
+        <h2>Starter</h2>
+        <p class="price">$29/mo</p>
+        <p>Includes 250,000 webhook deliveries per month, 7-day replay retention, and email alerts.</p>
+      </div>
+      <div class="plan">
+        <h2>Team</h2>
+        <p class="price">$89/mo</p>
+        <p>Includes 2,000,000 deliveries per month, 30-day replay retention, and S3 dead-letter exports.</p>
+      </div>
+    </section>
+
+    <table>
+      <thead>
+        <tr><th>Region</th><th>Retry Limit</th><th>Retention</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>us-east</td><td>12 attempts</td><td>30 days</td></tr>
+        <tr><td>eu-central</td><td>12 attempts</td><td>30 days</td></tr>
+      </tbody>
+    </table>
+
+    <section class="sla-note">
+      <p>Refund and billing policy: annual plans can be cancelled within 30 days of invoice for a full prorated refund without penalty. Every webhook retry stores its HTTP status code, latency in milliseconds, and HMAC signature header for independent audit verification before any delivery is dropped from the dead-letter archive.</p>
+    </section>
+  </main>
+  <footer>
+    RelayQueue v2.4.0 · Support: https://status.relayqueue.example
+  </footer>
+</body>
+</html>

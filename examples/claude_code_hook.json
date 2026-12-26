@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -c \"import json, shutil, subprocess, sys; d = json.load(sys.stdin); p = str((d.get('tool_input') or {}).get('file_path') or ''); exe = shutil.which('domguard'); sys.exit(subprocess.run(([exe] if exe else ['uvx', '--from', 'git+https://github.com/mellow-sh/domguard.git', 'domguard']) + ['check', p, '--viewports', '1440x900,390x844']).returncode if p.lower().endswith(('.html', '.htm')) else 0)\""
+          }
+        ]
+      }
+    ]
+  }
+}

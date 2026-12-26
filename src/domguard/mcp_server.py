@@ -1,0 +1,252 @@
+"""Pure-stdlib newline-delimited JSON-RPC 2.0 stdio MCP server for domguard."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import sys
+from typing import Any
+
+from domguard import __version__
+from domguard.facts import diff_fact_files
+from domguard.physics import check_page, check_site
+from domguard.types import CheckReport, DEFAULT_VIEWPORTS, Viewport
+
+PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
+
+TOOLS_SPEC: list[dict[str, Any]] = [
+    {
+        "name": "domguard_check",
+        "description": (
+            "Render a local HTML file, static site directory, or http(s) URL in headless Chromium across "
+            "desktop/tablet/mobile viewports and fail closed on horizontal overflow, clipped text, in-flow "
+            "sibling overlap, display:none/opacity/font-size cloaking, composited WCAG 2.1 contrast failures, "
+            "broken images, leaked debug tokens, offline asset leaks, and optional baseline fact drops."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "HTML file path, site directory, or http(s) URL."},
+                "entry_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Entry HTML paths relative to target when target is a directory.",
+                },
+                "viewports": {
+                    "type": "array",
+                    "items": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "minItems": 2,
+                        "maxItems": 2,
+                    },
+                    "description": "List of [width, height] viewports. Defaults to 1440x900, 1024x768, 390x844.",
+                },
+                "offline": {"type": "boolean", "default": False},
+                "allow_external": {"type": "boolean", "default": False},
+                "cloak_min_words": {"type": "integer", "default": 40},
+                "baseline": {"type": "string", "description": "Optional baseline HTML/Markdown file path."},
+                "required_literals": {"type": "array", "items": {"type": "string"}},
+                "save_shots_dir": {"type": "string", "description": "Optional directory to save PNG screenshots."},
+                "strict": {"type": "boolean", "default": False},
+            },
+            "required": ["target"],
+        },
+    },
+    {
+        "name": "domguard_diff_facts",
+        "description": (
+            "Verify byte-exact retention of code blocks, inline code, CLI flags, URLs, file paths, versions, "
+            "and numbers/prices between baseline and candidate HTML or Markdown files without launching a browser."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "baseline": {"type": "string", "description": "Path to baseline HTML, Markdown, or text file."},
+                "candidate": {"type": "string", "description": "Path to candidate HTML, Markdown, or text file."},
+                "required_literals": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["baseline", "candidate"],
+        },
+    },
+]
+
+
+def _write_msg(payload: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def _error_response(req_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
+def _parse_viewports(raw: Any) -> list[Viewport] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("viewports must be a non-empty list of [width, height] pairs.")
+    out: list[Viewport] = []
+    for item in raw:
+        if not isinstance(item, list) or len(item) != 2:
+            raise ValueError("Each viewport must be a [width, height] array.")
+        w, h = int(item[0]), int(item[1])
+        if w <= 0 or h <= 0:
+            raise ValueError("Viewport dimensions must be positive integers.")
+        out.append((w, h))
+    return out
+
+
+def _parse_str_list(raw: Any, param_name: str) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        raise ValueError(f"Parameter '{param_name}' must be a list of strings.")
+    return list(raw)
+
+
+def _call_tool(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    if not isinstance(args, dict):
+        return {"error": "Tool arguments must be a JSON object."}, True
+
+    if name == "domguard_check":
+        target = args.get("target")
+        if not isinstance(target, str) or not target.strip():
+            return {"error": "Parameter 'target' must be a non-empty string."}, True
+        vps = _parse_viewports(args.get("viewports"))
+        strict = bool(args.get("strict", False))
+        offline = bool(args.get("offline", False))
+        allow_external = bool(args.get("allow_external", False))
+        cloak_min_words = int(args.get("cloak_min_words", 40))
+        baseline = args.get("baseline") or None
+        req_lits = _parse_str_list(args.get("required_literals"), "required_literals")
+        entry_paths = _parse_str_list(args.get("entry_paths"), "entry_paths")
+        shots = args.get("save_shots_dir") or None
+
+        from pathlib import Path
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(target)
+        is_url = parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
+        if not is_url and Path(target).is_dir():
+            rep = check_site(
+                target,
+                entry_paths=entry_paths or None,
+                viewports=vps or list(DEFAULT_VIEWPORTS),
+                allow_external=allow_external,
+                cloak_min_words=cloak_min_words,
+                save_shots_dir=shots,
+                baseline=baseline,
+                required_literals=req_lits,
+            )
+        else:
+            rep = check_page(
+                target,
+                viewports=vps or list(DEFAULT_VIEWPORTS),
+                offline=offline,
+                allow_external=allow_external,
+                cloak_min_words=cloak_min_words,
+                save_shots_dir=shots,
+                baseline=baseline,
+                required_literals=req_lits,
+            )
+        return rep.to_dict(strict=strict), False
+
+    if name == "domguard_diff_facts":
+        baseline = args.get("baseline")
+        candidate = args.get("candidate")
+        if not isinstance(baseline, str) or not isinstance(candidate, str):
+            return {"error": "Parameters 'baseline' and 'candidate' must be file path strings."}, True
+        req_lits = _parse_str_list(args.get("required_literals"), "required_literals")
+        findings = diff_fact_files(baseline, candidate, required_literals=req_lits)
+        rep = CheckReport(targets=[candidate], viewports=[], findings=findings)
+        return rep.to_dict(strict=False), False
+
+    return {"error": f"Unknown tool: {name}"}, True
+
+
+def handle_message(msg: Any) -> dict[str, Any] | None:
+    """Process one parsed JSON-RPC 2.0 request/notification dict."""
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+        return _error_response(msg.get("id") if isinstance(msg, dict) else None, -32600, "Invalid JSON-RPC 2.0 request.")
+
+    has_id = "id" in msg
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if "params" in msg and msg["params"] is not None and not isinstance(msg["params"], dict):
+        return _error_response(req_id, -32602, "Invalid params: expected a JSON object.") if has_id else None
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+    if not isinstance(method, str):
+        return _error_response(req_id, -32600, "Missing method name.") if has_id else None
+
+    if not has_id:
+        return None
+
+    if method == "initialize":
+        client_ver = params.get("protocolVersion")
+        ver = client_ver if isinstance(client_ver, str) and client_ver in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": ver,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "domguard", "version": __version__},
+            },
+        }
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS_SPEC}}
+
+    if method == "tools/call":
+        name = params.get("name")
+        arguments = params.get("arguments", {})
+        if not isinstance(name, str):
+            return _error_response(req_id, -32602, "tools/call requires string 'name'.")
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                payload, is_err = _call_tool(name, arguments)
+        except Exception as exc:
+            payload, is_err = {"error": f"{type(exc).__name__}: {exc}"}, True
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                "isError": is_err,
+            },
+        }
+
+    return _error_response(req_id, -32601, f"Method not found: {method}")
+
+
+def _ensure_utf8_stdio() -> None:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def run_stdio_server() -> int:
+    """Serve MCP JSON-RPC 2.0 requests line-by-line over stdin/stdout."""
+    _ensure_utf8_stdio()
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError as exc:
+            _write_msg(_error_response(None, -32700, f"Parse error: {exc.msg}"))
+            continue
+        resp = handle_message(msg)
+        if resp is not None:
+            _write_msg(resp)
+    return 0
