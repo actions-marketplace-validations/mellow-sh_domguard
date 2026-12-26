@@ -193,6 +193,22 @@ async (cloakMinWords) => {
     }
 
     const cs = getComputedStyle(el);
+    // Anti-cloaking must run BEFORE the zero-size box skip: sub-1px / 0px font-size can collapse rect.height to 0 on Linux Chromium.
+    if (hasDirectText(el) && !isSrOnly(el)) {
+      const op = effectiveOpacity(el);
+      const fs = parseFloat(cs.fontSize);
+      if (op < 0.05 || fs < 1.0) {
+        cloaked.push({
+          tag,
+          kind: op < 0.05 ? 'opacity' : 'font_size',
+          opacity: Math.round(op * 1000) / 1000,
+          fontSize: fs,
+          selector: cssSelector(el),
+          text: (el.innerText || el.textContent || '').trim().slice(0, 60),
+        });
+      }
+    }
+
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) {
       if (tag === 'img' && !isSrOnly(el)) {
@@ -238,22 +254,6 @@ async (cloakMinWords) => {
           clientH: Math.round(el.clientHeight),
           selector: cssSelector(el),
           text: (el.innerText || '').trim().slice(0, 40),
-        });
-      }
-    }
-
-    // Anti-cloaking: effective opacity near zero or sub-1px font-size keeping text in DOM.
-    if (hasDirectText(el) && !isSrOnly(el)) {
-      const op = effectiveOpacity(el);
-      const fs = parseFloat(cs.fontSize);
-      if (op < 0.05 || fs < 1.0) {
-        cloaked.push({
-          tag,
-          kind: op < 0.05 ? 'opacity' : 'font_size',
-          opacity: Math.round(op * 1000) / 1000,
-          fontSize: fs,
-          selector: cssSelector(el),
-          text: (el.innerText || '').trim().slice(0, 60),
         });
       }
     }
