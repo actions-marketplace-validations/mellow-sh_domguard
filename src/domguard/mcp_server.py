@@ -20,9 +20,11 @@ TOOLS_SPEC: list[dict[str, Any]] = [
         "name": "domguard_check",
         "description": (
             "Render a local HTML file, static site directory, or http(s) URL in headless Chromium across "
-            "desktop/tablet/mobile viewports and fail closed on horizontal overflow, clipped text, in-flow "
-            "sibling overlap, display:none/opacity/font-size cloaking, composited WCAG 2.1 contrast failures, "
-            "broken images, leaked debug tokens, offline asset leaks, and optional baseline fact drops."
+            "desktop/tablet/mobile viewports (including open Shadow DOM) and fail closed on horizontal "
+            "overflow, clipped text, in-flow sibling overlap, anti-cloaking/demoted baseline facts, "
+            "composited WCAG 2.1 contrast failures, broken or distorted images, mobile tap-target/CLS "
+            "defects, objective table overflow/truncation/IEEE-float leaks, conditional RTL defects, "
+            "blocked redirects, leaked debug tokens, offline asset leaks, and optional baseline fact drops."
         ),
         "inputSchema": {
             "type": "object",
@@ -49,6 +51,8 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "baseline": {"type": "string", "description": "Optional baseline HTML/Markdown file path."},
                 "required_literals": {"type": "array", "items": {"type": "string"}},
                 "save_shots_dir": {"type": "string", "description": "Optional directory to save PNG screenshots."},
+                "interactive": {"type": "boolean", "default": False, "description": "Opt-in click probe for tabs, disclosures, and modals."},
+                "interactive_max_steps": {"type": "integer", "default": 8, "minimum": 1, "maximum": 30, "description": "Max controls clicked when interactive=true."},
                 "strict": {"type": "boolean", "default": False},
             },
             "required": ["target"],
@@ -123,6 +127,11 @@ def _call_tool(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         req_lits = _parse_str_list(args.get("required_literals"), "required_literals")
         entry_paths = _parse_str_list(args.get("entry_paths"), "entry_paths")
         shots = args.get("save_shots_dir") or None
+        interactive = bool(args.get("interactive", False))
+        raw_steps = args.get("interactive_max_steps", 8)
+        if isinstance(raw_steps, bool) or not isinstance(raw_steps, int):
+            raise ValueError("Parameter 'interactive_max_steps' must be an integer.")
+        interactive_max_steps = max(1, min(30, raw_steps))
 
         from pathlib import Path
         from urllib.parse import urlsplit
@@ -134,11 +143,14 @@ def _call_tool(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 target,
                 entry_paths=entry_paths or None,
                 viewports=vps or list(DEFAULT_VIEWPORTS),
+                offline=offline,
                 allow_external=allow_external,
                 cloak_min_words=cloak_min_words,
                 save_shots_dir=shots,
                 baseline=baseline,
                 required_literals=req_lits,
+                interactive=interactive,
+                interactive_max_steps=interactive_max_steps,
             )
         else:
             rep = check_page(
@@ -150,6 +162,8 @@ def _call_tool(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 save_shots_dir=shots,
                 baseline=baseline,
                 required_literals=req_lits,
+                interactive=interactive,
+                interactive_max_steps=interactive_max_steps,
             )
         return rep.to_dict(strict=strict), False
 

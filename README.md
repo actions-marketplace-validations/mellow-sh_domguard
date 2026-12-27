@@ -1,12 +1,12 @@
 # domguard
 
-Headless Chromium checks for rendered HTML layout bugs, hidden DOM text, composited WCAG 2.1 contrast, broken images, leaked debug strings, and missing facts after an edit. It runs locally on Python with Playwright, ColorAide, Selectolax, and markdown-it-py, with no model weights to download.
+Headless Chromium checks for rendered HTML layout bugs, open Shadow DOM, hidden or demoted text, composited WCAG 2.1 contrast, mobile/table/RTL geometry bugs, broken images, leaked debug strings, and missing facts after an edit. It runs locally on Python with Playwright, ColorAide, Selectolax, and markdown-it-py, with no model weights to download.
 
 ## Why I built it
 
-Accessibility-tree tools are good for clicking through a UI, but they do not see rendered pixels. When coding agents edit HTML or CSS, they regularly leave behind pages that look fine to DOM queries while failing in a real browser. Typical examples include horizontal scroll on narrow mobile screens, cards overlapping from negative margins, faded text on top of translucent backgrounds, or broken blocks hidden with `display: none` so errors disappear. Agents also sometimes drop prices, links, or CLI flags when rewriting a page.
+Accessibility-tree tools are good for clicking through a UI, but they do not see rendered pixels. When coding agents edit HTML or CSS, they regularly leave behind pages that look fine to DOM queries while failing in a real browser. Typical examples include horizontal scroll on narrow mobile screens, cards overlapping from negative margins, faded text on top of translucent backgrounds, or broken blocks hidden with `display: none` or collapsed into `<details>` so errors disappear. Agents also sometimes drop prices, links, or CLI flags when rewriting a page.
 
-This tool loads each page in Chromium at desktop, tablet, and phone viewports (`1440x900`, `1024x768`, and `390x844` by default). It inspects computed styles and element bounding boxes directly, prints actionable CSS selectors for failures, and returns a non-zero exit code when an error rule fires.
+This tool loads each page in Chromium at desktop, tablet, and phone viewports (`1440x900`, `1024x768`, and `390x844` by default). It inspects computed styles and element bounding boxes directly across light DOM and open Shadow DOM, prints actionable CSS selectors for failures, and returns a non-zero exit code when an error rule fires.
 
 ![Mobile screenshot of the bundled broken agent-edit example](docs/demos/broken.html_390x844.png)
 
@@ -15,14 +15,14 @@ This tool loads each page in Chromium at desktop, tablet, and phone viewports (`
 Requires Python 3.11 or newer.
 
 ```sh
-uv tool install git+https://github.com/mellow-sh/domguard.git
+uv tool install git+https://github.com/mellow-sh/domguard.git@v0.2.0
 playwright install chromium
 ```
 
 Or run it directly without installing globally:
 
 ```sh
-uvx --from git+https://github.com/mellow-sh/domguard.git domguard check ./dist
+uvx --from git+https://github.com/mellow-sh/domguard.git@v0.2.0 domguard check ./dist
 ```
 
 To work on this repo locally:
@@ -53,8 +53,12 @@ Common ways to run it on your own projects:
 # Static build directory served over a temporary 127.0.0.1 HTTP port
 domguard check ./dist --entry index.html --entry pricing.html
 
-# Standalone HTML report tested strictly offline over file://
+# Standalone HTML report or static directory tested offline
 domguard check ./out/report.html --offline
+domguard check ./dist --offline
+
+# Opt-in click probe for tabs, disclosures, and modals (off by default)
+domguard check ./dist --interactive --interactive-max-steps 8
 
 # Live HTTP or HTTPS URL (external assets load normally unless --offline is set)
 domguard check https://example.com --viewports 1440x900,390x844
@@ -71,15 +75,28 @@ domguard diff docs/old.md docs/new.md --require "SLA-24h"
 | `ELEMENT_HORIZONTAL_CLIP` | warn | Non-fixed element extends past viewport bounds outside scrollable wrappers, `pre`, `table`, or skip links. |
 | `TEXT_CLIPPED_OVERFLOW_HIDDEN` | error | Direct text overflows vertically inside `overflow: hidden` when `text-overflow: ellipsis` is not set. |
 | `SIBLING_TEXT_OVERLAP` | error | Two in-flow text siblings overlap by more than 8% of the smaller element's area. |
-| `ANTI_CLOAKING_HIDDEN_TEXT` | error | Visible text uses `opacity < 0.05` or `font-size < 1px`. Also flags hidden containers holding 40 or more words outside `sr-only`, `details`, `dialog`, tab panels, accordions, modals, drawers, and popovers. |
+| `ANTI_CLOAKING_HIDDEN_TEXT` | error | Visible text uses `opacity < 0.05` or `font-size < 1px`, or hidden/collapsed/offscreen containers conceal 40+ words (ignoring `<template>` and wired `sr-only`/disclosure controls), or baseline facts were demoted into closed `<details>`/`<dialog>` or hidden DOM. |
 | `WCAG_CONTRAST_FAIL` | error | Alpha-composited sRGB contrast falls below 4.5:1 for normal text or 3.0:1 for large text. Parses `rgb()`, `rgba()`, `hsl()`, `oklch()`, `lab()`, and `color()`. |
-| `BROKEN_IMAGE` | error | Visible `<img>` finished loading with `naturalWidth === 0`. Skips external images that were blocked by default local isolation. |
-| `RAW_DEBUG_TOKEN_LEAK` | error | Visible `[object Object]`, `ErrXxx`, `Some(...)`, `Ok(...)`, or standalone `NaN`/`undefined` appears outside `<code>` or `<pre>`. |
+| `BROKEN_IMAGE` | error | Visible `<img>` finished loading with `naturalWidth === 0`. Skips external images blocked by local isolation. |
+| `IMAGE_ASPECT_DISTORTED` | warn | Visible `<img>` (`object-fit` unset/`fill`/`none`) distorts natural aspect ratio by more than 18%. |
+| `MOBILE_LAYOUT_SHIFT_CLS` | error / warn | Mobile (`vw <= 480`) Cumulative Layout Shift exceeds `0.25` (error) or `0.10` (warn). |
+| `MOBILE_TAP_TARGET_SMALL` | warn | Interactive mobile control is smaller than `24x24px` (WCAG 2.2 AA SC 2.5.8; inline prose links exempt). |
+| `MOBILE_TAP_TARGET_OVERLAP` | error | Two non-nested mobile tap targets overlap by more than `4x4px`. |
+| `TABLE_UNSCROLLABLE_OVERFLOW` | error | Wide `<table>` exceeds viewport width without a horizontal scroll wrapper. |
+| `TABLE_NUMERIC_TRUNCATED` | error | Numeric or unit table cell overflows horizontally inside `overflow: hidden` or ellipsis clipping. |
+| `RAW_DEBUG_TOKEN_LEAK` | error | Visible `[object Object]`, `ErrXxx`, `Some(...)`, `Ok(...)`, or standalone `NaN`/`undefined` (plus `null` in table cells) appears outside `<code>` or `<pre>`. |
+| `RAW_IEEE_FLOAT_LEAK` | error | Unformatted IEEE-754 float noise (e.g. `0.30000000000000004`) renders in a table cell. |
+| `RTL_GLYPH_CLIPPED` | error | RTL/BiDi text clips vertically (runs only when `dir="rtl"` or Arabic/Hebrew text is present). |
+| `RTL_BIDI_OVERFLOW` | error | Mixed RTL/LTR token overflows horizontally without a scroll wrapper. |
+| `RTL_DIRECTIONAL_MISALIGN` | warn | Explicit RTL block sets `text-align: left` or RTL nav shows an unflipped right chevron. |
+| `INTERACTIVE_MODAL_OCCLUSION_TRAP` | error | Opt-in `--interactive`: open dialog/modal center or close control is covered by another element. |
+| `INTERACTIVE_BROKEN_REQUEST` | error | Opt-in `--interactive`: HTTP `>= 400` response during load or after clicking a control. |
+| `BLOCKED_REDIRECT` | error | Server returned a disallowed `3xx` hop (cross-origin when external requests are off, non-`http(s)` scheme, userinfo URL, or private/loopback/metadata IP from a public origin). |
 | `OFFLINE_ASSET_LEAK` | error | Page attempts an external network request while `--offline` is enabled. |
 | `CONSOLE_ERROR` | error | Browser logs a console error during load. Skips aborted external requests and `/api/*` 404 responses on local static previews. |
 | `PAGE_RUNTIME_ERROR` | error | Page throws an uncaught JavaScript exception during load. |
 | `UNLABELLED_CLICKABLE` | warn | Clickable `div` or `span` lacks a semantic role or accessible name. |
-| `FACT_DROPPED` | error | A code block, inline code span, CLI flag, URL, file path, version, number, or `--require` string from `--baseline` is missing. Hidden DOM nodes are stripped before counting. |
+| `FACT_DROPPED` | error | A code block, inline code span, CLI flag, URL, file path, version, number, or `--require` string from `--baseline` is missing. Hidden DOM and closed `<details>`/`<dialog>` bodies are excluded before counting. |
 
 ## Output formats and exit codes
 
@@ -101,7 +118,7 @@ Copy [`examples/claude_code_hook.json`](examples/claude_code_hook.json) into you
 
 ## MCP server
 
-The CLI also includes a stdio JSON-RPC 2.0 server with two tools: `domguard_check` and `domguard_diff_facts`. The `domguard_check` tool defaults to `allow_external: false` for local files and HTTP(S) URLs alike.
+The CLI also includes a stdio JSON-RPC 2.0 server with two tools: `domguard_check` and `domguard_diff_facts`. The `domguard_check` tool defaults to `allow_external: false` and `interactive: false` for local files, directories, and HTTP(S) URLs.
 
 ```json
 {
@@ -117,7 +134,7 @@ The CLI also includes a stdio JSON-RPC 2.0 server with two tools: `domguard_chec
 ## GitHub Action
 
 ```yaml
-- uses: mellow-sh/domguard@v0.1.0
+- uses: mellow-sh/domguard@v0.2.0
   with:
     target: ./dist
     viewports: 1440x900,1024x768,390x844
@@ -135,13 +152,19 @@ from domguard import check_page, check_site, diff_fact_files
 report = check_page("examples/broken_agent_edit/broken.html", baseline="examples/broken_agent_edit/baseline.html")
 print(report.ok(), report.error_count, report.warn_count)
 
-site_report = check_site("./dist", entry_paths=["index.html", "pricing.html"])
+site_report = check_site("./dist", entry_paths=["index.html", "pricing.html"], offline=True)
 fact_findings = diff_fact_files("docs/old.md", "docs/new.md", required_literals=["SLA-24h"])
 ```
 
 ## Security
 
-Local site checks bind strictly to loopback on an ephemeral port, enforce exact scheme, hostname, and port matching, and reject URL userinfo spoofing. Offline checks restrict `file://` loads to the target file's parent directory and abort every external or localhost HTTP request. Directory entry paths are resolved on disk before serving and rejected if they escape the site root.
+Chromium contexts pass `service_workers="block"`, so remote pages cannot bypass request filtering with a Service Worker.
+
+HTTP requests are fetched manually with `max_redirects=0`. Each redirect hop is validated before following. Non-`http(s)` schemes (such as `file://`), userinfo URLs, and cross-origin hops when `allow_external` is false are aborted. Hops from public origins into loopback, RFC1918, link-local (`169.254.169.254`), or reserved IPs are also aborted.
+
+Local checks bind strictly to `127.0.0.1` on an ephemeral port. Directory listings return `403`, and symlinks resolving outside `html_path.parent` or `site_root` are rejected. Regular sibling files inside that directory stay readable over loopback HTTP (and single-file `file://` under `--offline`). Directory entry paths reject NUL bytes, UNC paths, absolute or drive paths, and escapes.
+
+Offline mode works on single HTML files (`file://`) and directory targets (loopback HTTP with external requests aborted as `OFFLINE_ASSET_LEAK`).
 
 ## License
 

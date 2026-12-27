@@ -29,7 +29,7 @@ def _run_cli(*args: str, env_extra: dict[str, str] | None = None) -> subprocess.
 def test_cli_version_and_missing_file_fault_anatomy() -> None:
     ver = _run_cli("--version")
     assert ver.returncode == 0
-    assert ver.stdout.strip() == "domguard 0.1.0"
+    assert ver.stdout.strip() == "domguard 0.2.0"
     assert ver.stderr == ""
 
     miss = _run_cli("check", "does-not-exist-12345.html")

@@ -134,11 +134,13 @@ def _build_parser() -> argparse.ArgumentParser:
         default=",".join(f"{w}x{h}" for w, h in DEFAULT_VIEWPORTS),
         help="Comma-separated WxH viewports (default: 1440x900,1024x768,390x844).",
     )
-    p_check.add_argument("--offline", action="store_true", help="Strict offline file:// mode; fail on external requests.")
+    p_check.add_argument("--offline", action="store_true", help="Strict offline mode; fail on external requests (file:// for single HTML, loopback HTTP for directories).")
     p_check.add_argument("--allow-external", action="store_true", default=None, help="Allow external CDN/font/image requests.")
     p_check.add_argument("--baseline", default=None, help="Baseline HTML/Markdown file for byte-exact fact retention.")
     p_check.add_argument("--require", action="append", default=[], help="Required literal string that must remain visible (repeatable).")
     p_check.add_argument("--cloak-min-words", type=int, default=40, help="Word threshold for hidden display:none cloaking (default: 40).")
+    p_check.add_argument("--interactive", action="store_true", help="Opt-in click probe for tabs/dialogs/controls to catch modal traps and post-click defects.")
+    p_check.add_argument("--interactive-max-steps", type=int, default=8, help="Max controls clicked when --interactive is set (default: 8, clamped 1..30).")
     p_check.add_argument("--save-shots", default=None, help="Directory to save viewport PNG screenshots.")
     p_check.add_argument("--format", choices=["text", "json", "github"], default="text", help="Output format (default: text).")
     p_check.add_argument("--strict", action="store_true", help="Fail with exit code 1 on warnings too.")
@@ -198,16 +200,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     is_url = parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
 
     try:
+        interactive_steps = max(1, min(30, int(args.interactive_max_steps)))
         if not is_url and Path(target).is_dir():
             report = check_site(
                 target,
                 entry_paths=args.entry or None,
                 viewports=vps,
+                offline=bool(args.offline),
                 allow_external=bool(args.allow_external) if args.allow_external is not None else False,
                 cloak_min_words=args.cloak_min_words,
                 save_shots_dir=args.save_shots,
                 baseline=args.baseline,
                 required_literals=args.require,
+                interactive=bool(args.interactive),
+                interactive_max_steps=interactive_steps,
             )
         else:
             report = check_page(
@@ -219,6 +225,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 save_shots_dir=args.save_shots,
                 baseline=args.baseline,
                 required_literals=args.require,
+                interactive=bool(args.interactive),
+                interactive_max_steps=interactive_steps,
             )
     except (FileNotFoundError, NotADirectoryError) as exc:
         _emit_error("FILE_NOT_FOUND", str(exc), target, "Verify the file or directory path exists and check any --entry or --baseline flags.")

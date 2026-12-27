@@ -1,11 +1,18 @@
 """domguard: deterministic Playwright layout physics, anti-cloaking, and factual preservation."""
 
-from domguard.facts import diff_fact_files, diff_facts, extract_factual_tokens, extract_html_factual_text
+from domguard.facts import (
+    detect_baseline_demoted_html_tokens,
+    diff_fact_files,
+    diff_facts,
+    extract_factual_tokens,
+    extract_html_collapsed_factual_text,
+    extract_html_factual_text,
+)
 from domguard.physics import check_page, check_site
 from domguard.static_checks import check_debug_token_leaks
 from domguard.types import CheckOptions, CheckReport, DEFAULT_VIEWPORTS, Finding, Viewport
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
@@ -17,8 +24,10 @@ __all__ = [
     "check_debug_token_leaks",
     "check_page",
     "check_site",
+    "detect_baseline_demoted_html_tokens",
     "diff_fact_files",
     "diff_facts",
     "extract_factual_tokens",
+    "extract_html_collapsed_factual_text",
     "extract_html_factual_text",
 ]

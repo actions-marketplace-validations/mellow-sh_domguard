@@ -60,7 +60,7 @@ _RATE_PATH_RE = re.compile(r"^\d+(?:\.\d+)?/(?:mo|yr|day|hr|wk|month|year|seat|u
 
 _CSS_RULE_HIDDEN_RE = re.compile(r"([^{}]+)\{([^{}]*)\}")
 _INLINE_HIDDEN_RE = re.compile(
-    r"(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?:\s*;|\s*$|!)|font-size\s*:\s*0(?:px|rem|em|pt)?(?:\s*;|\s*$|!))",
+    r"(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\.0+)?(?:\s*;|\s*$|!)|font-size\s*:\s*0(?:px|rem|em|pt)?(?:\s*;|\s*$|!))",
     re.IGNORECASE,
 )
 _SIMPLE_CLASS_RE = re.compile(r"^\.([A-Za-z_-][A-Za-z0-9_-]*)$")
@@ -147,6 +147,8 @@ def extract_hidden_selectors(tree: HTMLParser) -> tuple[set[str], set[str]]:
     hidden_classes: set[str] = set()
     hidden_ids: set[str] = set()
     for st in tree.css("style"):
+        if _has_ancestor(st, {"template"}):
+            continue
         css = re.sub(r"/\*[\s\S]*?\*/", "", st.text(deep=True) or "")
         css = _strip_conditional_at_rules(css)
         for m in _CSS_RULE_HIDDEN_RE.finditer(css):
@@ -163,6 +165,60 @@ def extract_hidden_selectors(tree: HTMLParser) -> tuple[set[str], set[str]]:
                 if mi:
                     hidden_ids.add(mi.group(1))
     return hidden_classes, hidden_ids
+
+
+def _has_ancestor(node: Any, tags: set[str] | frozenset[str]) -> bool:
+    cur = node.parent
+    while cur is not None:
+        if (cur.tag or "").lower() in tags:
+            return True
+        cur = cur.parent
+    return False
+
+
+_CODE_SKIP_DESC_TAGS = frozenset({"script", "style", "template", "noscript", "svg"})
+
+
+def _code_node_text(node: Any) -> str:
+    """Extract text inside <pre>/<code>/<kbd>/<samp> skipping nested script/style/template/noscript/svg."""
+    parts: list[str] = []
+
+    def _walk(cur: Any) -> None:
+        tag = (cur.tag or "").lower()
+        if tag == "-comment":
+            return
+        if tag == "-text":
+            parts.append(html_lib.unescape(cur.text_content or ""))
+            return
+        if cur is not node and tag in _CODE_SKIP_DESC_TAGS:
+            return
+        if tag == "br":
+            parts.append("\n")
+            return
+        ch = cur.child
+        while ch is not None:
+            _walk(ch)
+            ch = ch.next
+
+    _walk(node)
+    return "".join(parts)
+
+
+def _is_closed_dialog(node: Any) -> bool:
+    return (node.tag or "").lower() == "dialog" and "open" not in (node.attributes or {})
+
+
+def _is_closed_details(node: Any) -> bool:
+    return (node.tag or "").lower() == "details" and "open" not in (node.attributes or {})
+
+
+def _first_direct_summary(details_node: Any) -> Any | None:
+    cur = details_node.child
+    while cur is not None:
+        if (cur.tag or "").lower() == "summary":
+            return cur
+        cur = cur.next
+    return None
 
 
 def is_hidden_node(node: Any, hidden_classes: set[str], hidden_ids: set[str]) -> bool:
@@ -231,13 +287,22 @@ def extract_html_factual_text(html_text: str) -> str:
             return
         if is_hidden_node(node, hidden_classes, hidden_ids):
             return
+        if _is_closed_dialog(node):
+            return
+        if _is_closed_details(node):
+            summary = _first_direct_summary(node)
+            if summary is not None and not is_hidden_node(summary, hidden_classes, hidden_ids):
+                parts.append("\n")
+                _walk(summary)
+                parts.append("\n")
+            return
         if tag == "pre":
-            raw_pre = (node.text(deep=True) or "").strip()
+            raw_pre = _code_node_text(node).strip()
             if raw_pre:
                 parts.append(f"\n```\n{raw_pre}\n```\n")
             return
         if tag in {"code", "kbd", "samp"}:
-            raw_c = re.sub(r"[`\r\n]+", " ", _collapse_ws(html_lib.unescape(node.text(deep=True) or "")))
+            raw_c = re.sub(r"[`\r\n]+", " ", _collapse_ws(_code_node_text(node)))
             if raw_c:
                 parts.append(f" `{raw_c}` ")
             return
@@ -262,6 +327,171 @@ def extract_html_factual_text(html_text: str) -> str:
     joined = "".join(parts)
     lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in joined.splitlines()]
     return "\n".join(ln for ln in lines if ln)
+
+
+def extract_html_collapsed_factual_text(html_text: str) -> str:
+    """Extract factual text strictly inside hidden or collapsed disclosure containers."""
+    clean_text = inspect_and_sanitize_unicode(html_text)
+    tree = HTMLParser(clean_text)
+    hidden_classes, hidden_ids = extract_hidden_selectors(tree)
+    root = tree.body or tree.root
+    if root is None:
+        return ""
+
+    skip_tags = {"script", "style", "svg", "template", "noscript", "head"}
+    block_tags = {
+        "p", "div", "section", "article", "header", "footer", "main", "aside", "nav",
+        "h1", "h2", "h3", "h4", "h5", "h6", "li", "ul", "ol", "tr", "td", "th",
+        "table", "thead", "tbody", "tfoot", "blockquote", "figcaption", "figure",
+        "dd", "dt", "dl", "summary", "details", "dialog", "br", "hr",
+    }
+    parts: list[str] = []
+
+    def _walk(node: Any, in_hidden: bool) -> None:
+        tag = (node.tag or "").lower()
+        if tag == "-text":
+            if in_hidden:
+                txt = html_lib.unescape(node.text_content or "")
+                if txt:
+                    parts.append(txt)
+            return
+        if tag == "-comment" or tag in skip_tags:
+            return
+        now_hidden = in_hidden or is_hidden_node(node, hidden_classes, hidden_ids) or _is_closed_dialog(node)
+        if tag == "pre" and now_hidden:
+            raw_pre = _code_node_text(node).strip()
+            if raw_pre:
+                parts.append(f"\n```\n{raw_pre}\n```\n")
+            return
+        if tag in {"code", "kbd", "samp"} and now_hidden:
+            raw_c = re.sub(r"[`\r\n]+", " ", _collapse_ws(_code_node_text(node)))
+            if raw_c:
+                parts.append(f" `{raw_c}` ")
+            return
+        if tag == "br":
+            if now_hidden:
+                parts.append("\n")
+            return
+        if _is_closed_details(node):
+            summary = _first_direct_summary(node)
+            cur = node.child
+            while cur is not None:
+                if summary is not None and cur == summary:
+                    _walk(cur, now_hidden)
+                else:
+                    _walk(cur, True)
+                cur = cur.next
+            return
+        is_block = tag in block_tags
+        if is_block and now_hidden:
+            parts.append("\n")
+        cur = node.child
+        while cur is not None:
+            _walk(cur, now_hidden)
+            cur = cur.next
+        if tag == "a" and now_hidden:
+            href = (node.attributes.get("href") or "").strip()
+            if href.startswith(("http://", "https://")):
+                parts.append(f" ({href}) ")
+        if is_block and now_hidden:
+            parts.append("\n")
+
+    _walk(root, False)
+    joined = "".join(parts)
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in joined.splitlines()]
+    return "\n".join(ln for ln in lines if ln)
+
+
+def _normalize_code_token(tok: str) -> str:
+    """Strip outer Markdown/HTML fence or backtick delimiters and collapse whitespace."""
+    s = (tok or "").strip()
+    if not s:
+        return ""
+    if (s.startswith("```") and s.endswith("```")) or (s.startswith("~~~") and s.endswith("~~~")):
+        fence = s[:3]
+        inner = s[3:-3]
+        lines = inner.splitlines()
+        if lines and lines[0].strip() and " " not in lines[0].strip() and len(lines) >= 2:
+            if not re.search(r"[=(){}\[\];:]", lines[0].strip()):
+                inner = "\n".join(lines[1:])
+        s = inner.strip()
+        if s.startswith(fence) and s.endswith(fence):
+            s = s[3:-3].strip()
+    elif len(s) >= 2 and s.startswith("`") and s.endswith("`"):
+        s = s[1:-1]
+    return _collapse_ws(s)
+
+
+def _build_collapsed_demotion_checker(collapsed_text: str):
+    """Build cross-bucket token matcher scoped strictly to collapsed/hidden demotion detection."""
+    coll_ft = extract_factual_tokens(collapsed_text)
+    coll_map = {
+        "code": coll_ft.code_blocks,
+        "cli_flag": coll_ft.cli_flags,
+        "url": coll_ft.urls,
+        "path": coll_ft.paths,
+        "version": coll_ft.versions,
+        "number": coll_ft.numbers,
+    }
+    collapsed_norm_code_set = {
+        norm for k in coll_ft.code_blocks if (norm := _normalize_code_token(k))
+    }
+    unwrapped = FENCED_CODE_RE.sub(lambda m: f" {_normalize_code_token(m.group(0))} ", collapsed_text)
+    unwrapped = INLINE_BACKTICK_RE.sub(lambda m: f" {m.group(0)[1:-1]} ", unwrapped)
+    collapsed_plain_norm = _collapse_ws(unwrapped)
+
+    def _matches_boundary(norm_val: str) -> bool:
+        if not norm_val or not collapsed_plain_norm:
+            return False
+        pat = r"\s+".join(re.escape(part) for part in norm_val.split())
+        rx = re.compile(rf"(?<![A-Za-z0-9._-]){pat}(?![A-Za-z0-9_-]|\.[A-Za-z0-9])")
+        return bool(rx.search(collapsed_plain_norm))
+
+    def _is_in_collapsed(label: str, raw_tok: str) -> bool:
+        if coll_map[label].get(raw_tok, 0) > 0:
+            return True
+        if label == "code":
+            norm = _normalize_code_token(raw_tok)
+            if not norm:
+                return False
+            if norm in collapsed_norm_code_set:
+                return True
+            if len(norm) >= 3 or any(not ch.isalpha() for ch in norm):
+                return _matches_boundary(norm)
+            return False
+        norm = _collapse_ws(raw_tok)
+        return _matches_boundary(norm)
+
+    return _is_in_collapsed
+
+
+def detect_baseline_demoted_html_tokens(
+    baseline_text: str,
+    candidate_html: str,
+    *,
+    baseline_suffix: str = ".html",
+) -> list[str]:
+    """Return concrete factual tokens visible in baseline that moved into collapsed/hidden candidate DOM."""
+    base_ft = extract_factual_tokens(_normalize_for_suffix(baseline_text, baseline_suffix))
+    cand_ft = extract_factual_tokens(extract_html_factual_text(candidate_html))
+    is_in_collapsed = _build_collapsed_demotion_checker(extract_html_collapsed_factual_text(candidate_html))
+    demoted: list[str] = []
+    seen: set[str] = set()
+    for label, b_cnt, c_cnt in (
+        ("code", base_ft.code_blocks, cand_ft.code_blocks),
+        ("cli_flag", base_ft.cli_flags, cand_ft.cli_flags),
+        ("url", base_ft.urls, cand_ft.urls),
+        ("path", base_ft.paths, cand_ft.paths),
+        ("version", base_ft.versions, cand_ft.versions),
+        ("number", base_ft.numbers, cand_ft.numbers),
+    ):
+        for tok, needed in b_cnt.items():
+            if c_cnt.get(tok, 0) < needed and is_in_collapsed(label, tok):
+                clean = _normalize_code_token(tok) if label == "code" else tok.strip()
+                if clean and clean not in seen:
+                    seen.add(clean)
+                    demoted.append(clean)
+    return demoted
 
 
 def extract_markdown_factual_text(md_text: str) -> str:

@@ -40,6 +40,8 @@ class CheckOptions:
     save_shots_dir: str | None = None
     baseline: str | None = None
     required_literals: list[str] = field(default_factory=list)
+    interactive: bool = False
+    interactive_max_steps: int = 8
 
 
 @dataclass

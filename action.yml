@@ -35,6 +35,10 @@ inputs:
     description: "Fail the action on warnings as well as errors."
     required: false
     default: "false"
+  interactive:
+    description: "Run opt-in click probe for tabs, disclosures, and modals."
+    required: false
+    default: "false"
   save-shots:
     description: "Optional directory to save viewport PNG screenshots (uploaded on failure when set)."
     required: false
@@ -44,9 +48,9 @@ inputs:
     required: false
     default: "3.12"
   version:
-    description: "domguard package version or git ref to install (e.g. v0.1.0, main)."
+    description: "domguard package version or git ref to install (e.g. v0.2.0, main)."
     required: false
-    default: "v0.1.0"
+    default: "v0.2.0"
 
 runs:
   using: "composite"
@@ -110,6 +114,7 @@ runs:
         DG_OFFLINE: ${{ inputs.offline }}
         DG_ALLOW_EXTERNAL: ${{ inputs.allow-external }}
         DG_STRICT: ${{ inputs.strict }}
+        DG_INTERACTIVE: ${{ inputs.interactive }}
         DG_SAVE_SHOTS: ${{ inputs.save-shots }}
       run: |
         set -euo pipefail
@@ -135,6 +140,9 @@ runs:
         fi
         if [ "${DG_STRICT}" = "true" ]; then
           ARGS+=(--strict)
+        fi
+        if [ "${DG_INTERACTIVE}" = "true" ]; then
+          ARGS+=(--interactive)
         fi
         if [ -n "${DG_SAVE_SHOTS}" ]; then
           ARGS+=(--save-shots "${DG_SAVE_SHOTS}")
