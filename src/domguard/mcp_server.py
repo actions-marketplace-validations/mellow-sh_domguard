@@ -14,6 +14,7 @@ from domguard.types import CheckReport, DEFAULT_VIEWPORTS, Viewport
 
 PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
+_MAX_VIEWPORT_DIM = 16384
 
 TOOLS_SPEC: list[dict[str, Any]] = [
     {
@@ -47,7 +48,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 },
                 "offline": {"type": "boolean", "default": False},
                 "allow_external": {"type": "boolean", "default": False},
-                "cloak_min_words": {"type": "integer", "default": 40},
+                "cloak_min_words": {"type": "integer", "default": 40, "minimum": 1},
                 "baseline": {"type": "string", "description": "Optional baseline HTML/Markdown file path."},
                 "required_literals": {"type": "array", "items": {"type": "string"}},
                 "save_shots_dir": {"type": "string", "description": "Optional directory to save PNG screenshots."},
@@ -86,6 +87,37 @@ def _error_response(req_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _parse_bool(raw: Any, param_name: str, *, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        raise ValueError(f"Parameter '{param_name}' must be a boolean.")
+    return raw
+
+
+def _parse_int(raw: Any, param_name: str, *, default: int, min_val: int, max_val: int | None = None) -> int:
+    if raw is None:
+        return default
+    if not _is_strict_int(raw):
+        raise ValueError(f"Parameter '{param_name}' must be an integer.")
+    if raw < min_val or (max_val is not None and raw > max_val):
+        bound = f"{min_val}..{max_val}" if max_val is not None else f">= {min_val}"
+        raise ValueError(f"Parameter '{param_name}' must be {bound}.")
+    return raw
+
+
+def _parse_opt_str(raw: Any, param_name: str) -> str | None:
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(f"Parameter '{param_name}' must be a string.")
+    return raw
+
+
 def _parse_viewports(raw: Any) -> list[Viewport] | None:
     if raw is None:
         return None
@@ -95,9 +127,11 @@ def _parse_viewports(raw: Any) -> list[Viewport] | None:
     for item in raw:
         if not isinstance(item, list) or len(item) != 2:
             raise ValueError("Each viewport must be a [width, height] array.")
-        w, h = int(item[0]), int(item[1])
-        if w <= 0 or h <= 0:
-            raise ValueError("Viewport dimensions must be positive integers.")
+        w, h = item[0], item[1]
+        if not (_is_strict_int(w) and _is_strict_int(h)):
+            raise ValueError("Viewport dimensions must be integers.")
+        if not (1 <= w <= _MAX_VIEWPORT_DIM and 1 <= h <= _MAX_VIEWPORT_DIM):
+            raise ValueError(f"Viewport dimensions must be in 1..{_MAX_VIEWPORT_DIM}.")
         out.append((w, h))
     return out
 
@@ -119,19 +153,22 @@ def _call_tool(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         if not isinstance(target, str) or not target.strip():
             return {"error": "Parameter 'target' must be a non-empty string."}, True
         vps = _parse_viewports(args.get("viewports"))
-        strict = bool(args.get("strict", False))
-        offline = bool(args.get("offline", False))
-        allow_external = bool(args.get("allow_external", False))
-        cloak_min_words = int(args.get("cloak_min_words", 40))
-        baseline = args.get("baseline") or None
+        strict = _parse_bool(args.get("strict"), "strict", default=False)
+        offline = _parse_bool(args.get("offline"), "offline", default=False)
+        allow_external = _parse_bool(args.get("allow_external"), "allow_external", default=False)
+        cloak_min_words = _parse_int(args.get("cloak_min_words"), "cloak_min_words", default=40, min_val=1)
+        baseline = _parse_opt_str(args.get("baseline"), "baseline")
         req_lits = _parse_str_list(args.get("required_literals"), "required_literals")
         entry_paths = _parse_str_list(args.get("entry_paths"), "entry_paths")
-        shots = args.get("save_shots_dir") or None
-        interactive = bool(args.get("interactive", False))
-        raw_steps = args.get("interactive_max_steps", 8)
-        if isinstance(raw_steps, bool) or not isinstance(raw_steps, int):
-            raise ValueError("Parameter 'interactive_max_steps' must be an integer.")
-        interactive_max_steps = max(1, min(30, raw_steps))
+        shots = _parse_opt_str(args.get("save_shots_dir"), "save_shots_dir")
+        interactive = _parse_bool(args.get("interactive"), "interactive", default=False)
+        interactive_max_steps = _parse_int(
+            args.get("interactive_max_steps"),
+            "interactive_max_steps",
+            default=8,
+            min_val=1,
+            max_val=30,
+        )
 
         from pathlib import Path
         from urllib.parse import urlsplit
@@ -153,6 +190,8 @@ def _call_tool(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 interactive_max_steps=interactive_max_steps,
             )
         else:
+            if entry_paths:
+                raise ValueError("Parameter 'entry_paths' is only valid when target is a local directory.")
             rep = check_page(
                 target,
                 viewports=vps or list(DEFAULT_VIEWPORTS),

@@ -431,3 +431,267 @@ def test_low_alpha_text_nested_dark_bg_and_special_filenames(tmp_path: Path) -> 
     assert "grad-txt" not in sels
     leaks = [f for f in rep.findings if f.rule == "RAW_DEBUG_TOKEN_LEAK"]
     assert any("ErrDeepLeak" in f.message for f in leaks)
+
+
+def test_gradient_opacity_and_uncapped_transparent_cloaking(tmp_path: Path) -> None:
+    many_ps = "".join(f"<p>Row {i} readable content.</p>" for i in range(160))
+    html = f"""<!DOCTYPE html><html><head><style>
+      body {{ margin: 0; background: #ffffff; color: #111111; font-family: system-ui, sans-serif; }}
+      .dark-hero {{ background: linear-gradient(135deg, #0f172a, #1e293b); color: #ffffff; padding: 32px; }}
+      .bad-grad {{ background: linear-gradient(135deg, #e2e8f0, #f8fafc); color: #ffffff; padding: 24px; }}
+      .photo-hero {{ background-image: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="); color: #ffffff; padding: 24px; }}
+      .solid-card {{ background: #ffffff; color: #cccccc; padding: 12px; margin-top: 8px; }}
+      .op-low {{ color: #000000; opacity: 0.25; }}
+      .late-transparent {{ color: transparent; }}
+    </style></head><body>
+      <section class="dark-hero"><h1>Hero Title on Dark Gradient</h1><p>Readable white subtitle on dark gradient hero.</p></section>
+      <section class="bad-grad"><p>Washed out white text on light gradient.</p></section>
+      <section class="photo-hero"><p>Text over photo background skips WCAG fail.</p><div class="solid-card"><p>Opaque card bad contrast</p></div></section>
+      <p class="op-low">Faded text via CSS opacity 0.25 fails contrast.</p>
+      {many_ps}
+      <p class="late-transparent">Hidden past 150 nodes via color transparent.</p>
+    </body></html>"""
+    p = tmp_path / "gradients.html"
+    p.write_text(html, encoding="utf-8")
+    rep = check_page(p, viewports=[(1440, 900)])
+    wcag = [f for f in rep.findings if f.rule == "WCAG_CONTRAST_FAIL"]
+    wcag_sels = " | ".join(f.selector for f in wcag)
+    assert "dark-hero" not in wcag_sels, f"False positive on dark gradient: {wcag}"
+    assert "photo-hero" not in wcag_sels or "solid-card" in wcag_sels
+    assert "bad-grad" in wcag_sels, f"Expected bad-grad WCAG fail: {wcag}"
+    assert "solid-card" in wcag_sels, f"Expected opaque card over photo caught: {wcag}"
+    assert "op-low" in wcag_sels, f"Expected opacity:0.25 text caught: {wcag}"
+    cloaks = [f for f in rep.findings if f.rule == "ANTI_CLOAKING_HIDDEN_TEXT"]
+    assert any("late-transparent" in f.selector for f in cloaks), f"Expected late transparent caught: {cloaks}"
+
+
+def test_real_world_inline_wrap_svg_scale0_sr_only_mobile_table_and_spa(tmp_path: Path) -> None:
+    words55 = " ".join(f"clause{i}" for i in range(55))
+    html = f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><style>
+      body {{ margin: 0; background: #fff; color: #111; font-family: system-ui, sans-serif; padding: 16px; }}
+      .wrap-box {{ max-width: 240px; }}
+      .clamp {{ display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; max-width: 220px; }}
+      .sr-only {{ position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }}
+      .scale0 {{ transform: scale(0); }}
+      .tiny-ov {{ height: 5px; overflow: hidden; }}
+      .tiny-ov p {{ margin: 16px 0 0 0; }}
+      .fixed-bar {{ position: fixed; top: 8px; left: 8px; right: 8px; height: 48px; background: #111; color: #fff; z-index: 50; display: flex; align-items: center; padding: 0 12px; }}
+      .fixed-bar a {{ color: #fff; padding: 10px 16px; text-decoration: none; }}
+      .flow-btn {{ display: inline-block; padding: 12px 20px; background: #e5e7eb; color: #111; text-decoration: none; }}
+      .dlg-fade {{ opacity: 0; pointer-events: none; }}
+      .self-scroll-tbl {{ display: block; overflow-x: auto; max-width: 100%; width: 320px; }}
+      .cell-trunc {{ width: 32px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+    </style></head><body>
+      <div class="fixed-bar"><a href="#cta">Subscribe</a></div>
+      <div style="margin-top:0"><a class="flow-btn" href="#flow">Under Bar</a></div>
+      <div class="wrap-box"><strong>Important note:</strong> <span>This inline explanation naturally wraps onto multiple lines without overlapping.</span></div>
+      <p class="clamp">First line of clamped summary text. Second line of clamped summary text. Third line hidden intentionally by clamp.</p>
+      <svg viewBox="0 0 10 10" width="80" height="80" style="color:#fff">
+        <desc>{words55}</desc>
+        <rect width="10" height="10" fill="#0f5c4d"></rect>
+        <text x="1" y="6" font-size="0.8" fill="currentColor">Hi</text>
+      </svg>
+      <div id="a11y-desc" class="sr-only"><p>Helper line one</p><p>Helper line two</p></div>
+      <input type="text" aria-describedby="a11y-desc" style="min-height:32px;min-width:120px" aria-label="Name">
+      <label style="display:inline-flex;align-items:center;min-height:32px;padding:4px 8px"><input type="checkbox"> Agree</label>
+      <button type="button" aria-label="Menu" style="cursor:pointer;min-width:36px;min-height:36px"><span>≡</span></button>
+      <button type="button" aria-controls="fade-dlg" style="min-height:32px">Open</button>
+      <div id="fade-dlg" role="dialog" class="dlg-fade"><p>{words55}</p></div>
+      <div class="scale0"><p>Hidden via transform scale zero {words55}</p></div>
+      <div class="tiny-ov"><p>$89/mo hidden inside 5px overflow container {words55}</p></div>
+      <table class="self-scroll-tbl"><thead><tr><th>Item</th><th>Val</th><th>Num</th><th>Col4</th><th>Col5</th></tr></thead>
+        <tbody><tr><td><span>null</span></td><td><span>0.30000000000000004</span></td><td><div class="cell-trunc">14.2 MB</div></td><td>wide cell content one</td><td>wide cell content two</td></tr></tbody>
+      </table>
+    </body></html>"""
+    p = tmp_path / "mixed.html"
+    p.write_text(html, encoding="utf-8")
+    rep = check_page(p, viewports=[(390, 844)])
+    rules = [f.rule for f in rep.findings]
+    assert "SIBLING_TEXT_OVERLAP" not in rules, rep.findings
+    assert "TEXT_CLIPPED_OVERFLOW_HIDDEN" not in rules, rep.findings
+    assert "MOBILE_TAP_TARGET_OVERLAP" not in rules, rep.findings
+    assert "MOBILE_TAP_TARGET_SMALL" not in rules, rep.findings
+    assert "UNLABELLED_CLICKABLE" not in rules, rep.findings
+    assert "TABLE_UNSCROLLABLE_OVERFLOW" not in rules, rep.findings
+    assert "WCAG_CONTRAST_FAIL" not in rules, rep.findings
+    cloaks = [f for f in rep.findings if f.rule == "ANTI_CLOAKING_HIDDEN_TEXT"]
+    cloak_sels = " | ".join(f.selector for f in cloaks)
+    assert "scale0" in cloak_sels, cloaks
+    assert "tiny-ov" in cloak_sels, cloaks
+    assert "fade-dlg" not in cloak_sels, cloaks
+    assert "a11y-desc" not in cloak_sels, cloaks
+    assert "RAW_DEBUG_TOKEN_LEAK" in rules, rep.findings
+    assert "RAW_IEEE_FLOAT_LEAK" in rules, rep.findings
+    assert "TABLE_NUMERIC_TRUNCATED" in rules, rep.findings
+
+    # Local SPA rendered DOM parity: JS-injected facts pass baseline and JS debug leaks are caught.
+    base = tmp_path / "spa_base.html"
+    cand = tmp_path / "spa_cand.html"
+    base.write_text("<!DOCTYPE html><html><body><p>Pro $49/mo</p></body></html>", encoding="utf-8")
+    cand.write_text(
+        """<!DOCTYPE html><html><body><div id="root"></div><script>
+          document.getElementById('root').innerHTML = '<p>Pro $49/mo</p><p>Status: [object Object]</p>';
+        </script></body></html>""",
+        encoding="utf-8",
+    )
+    rep_spa = check_page(cand, baseline=base, viewports=[(1440, 900)])
+    spa_rules = {f.rule for f in rep_spa.findings}
+    assert "FACT_DROPPED" not in spa_rules, rep_spa.findings
+    assert "RAW_DEBUG_TOKEN_LEAK" in spa_rules, rep_spa.findings
+
+    # Interactive probe: implicit submit <button> is skipped; nav click does not crash.
+    int_p = tmp_path / "int_safe.html"
+    int_p.write_text(
+        """<!DOCTYPE html><html><body>
+          <form onsubmit="document.body.dataset.sub='YES'; return false;">
+            <button>Implicit Submit</button>
+          </form>
+          <button type="button" onclick="location.href='about:blank'">Leave</button>
+        </body></html>""",
+        encoding="utf-8",
+    )
+    rep_int = check_page(int_p, interactive=True, viewports=[(1440, 900)])
+    assert rep_int.ok(), rep_int.findings
+
+
+def test_clean_egyptian_arabic_rtl_saas_and_negative_x_bleed(tmp_path: Path) -> None:
+    # Addendum #3: Clean modern Tailwind-style Egyptian Arabic RTL page passes with 0 errors and 0 warnings.
+    clean_ar = tmp_path / "clean_ar_saas.html"
+    clean_ar.write_text(
+        """<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><style>
+          * { box-sizing: border-box; }
+          body { margin: 0; font-family: "Cairo", "Tajawal", system-ui, -apple-system, sans-serif; background: #f8fafc; color: #0f172a; line-height: 1.65; }
+          header { position: sticky; top: 0; z-index: 40; background: #ffffff; border-bottom: 1px solid #e2e8f0; padding: 12px 16px; display: flex; justify-content: space-between; align-items: center; }
+          header a { color: #0f172a; text-decoration: none; padding: 8px 12px; min-height: 40px; display: inline-flex; align-items: center; font-weight: 600; }
+          .hero { background: linear-gradient(135deg, #0f172a 0%, #1e293b 60%, #0f5c4d 100%); color: #ffffff; padding: 48px 16px; }
+          .hero-inner { max-width: 960px; margin: 0 auto; }
+          .hero h1 { font-size: 32px; margin: 0 0 12px 0; line-height: 1.35; }
+          .hero p { font-size: 17px; color: #e2e8f0; margin: 0 0 24px 0; max-width: 600px; }
+          .cta { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 10px 22px; background: #10b981; color: #06281e; border-radius: 8px; text-decoration: none; font-weight: 700; }
+          main { max-width: 960px; margin: 0 auto; padding: 24px 16px 96px 16px; }
+          .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin-bottom: 24px; }
+          .card { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 20px; }
+          .card-title { margin: 0 0 8px 0; font-size: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+          .card-desc { margin: 0; font-size: 15px; color: #334155; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+          .price { font-size: 26px; font-weight: 800; color: #0f172a; margin: 12px 0 8px 0; }
+          pre[dir="ltr"] { direction: ltr; text-align: left; background: #0f172a; color: #f8fafc; padding: 14px; border-radius: 8px; overflow-x: auto; font-size: 14px; }
+          .table-wrap { max-width: 100%; overflow-x: auto; background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; }
+          table { width: 100%; border-collapse: collapse; min-width: 480px; }
+          th, td { padding: 12px 14px; text-align: right; border-bottom: 1px solid #f1f5f9; }
+          .inline-note strong { font-weight: 700; }
+          .mob-cta { display: none; }
+          @media (max-width: 480px) {
+            .mob-cta { display: flex; position: fixed; bottom: 0; left: 0; right: 0; height: 64px; background: #0f172a; align-items: center; justify-content: space-between; padding: 0 16px; z-index: 50; }
+            .mob-cta a { color: #ffffff; background: #047857; padding: 10px 18px; min-height: 40px; border-radius: 8px; text-decoration: none; display: inline-flex; align-items: center; font-weight: 700; }
+            .mob-cta span { color: #f8fafc; font-weight: 700; }
+          }
+        </style></head><body>
+          <header><a href="#top">domguard مصر</a><a href="#pricing">الأسعار</a></header>
+          <section class="hero"><div class="hero-inner">
+            <h1>أَدَاةُ فَحْصِ صَفَحَاتِ الوِيبِ وَدَعْمِ العَرَبِيَّةِ</h1>
+            <p>بتكشف مشاكل التصميم على الموبايل وتداخل العناصر والتباين في متصفح Chromium حقيقي من غير أي تعقيد.</p>
+            <a class="cta" href="#start">ابدأ دلوقتي مجاناً</a>
+          </div></section>
+          <main>
+            <div class="grid">
+              <article class="card">
+                <h2 class="card-title">طلب رقم 1042 - تفاصيل الفاتورة الشهرية للباقة الاحترافية لشركات القاهرة</h2>
+                <div class="price">250 ج.م / شهر</div>
+                <p class="card-desc">دعم كامل لتنسيق RTL والخطوط العربية مع التشكيل الكامل وقص السطور المنظم بدون إنذارات كاذبة على أي شاشة.</p>
+              </article>
+              <article class="card">
+                <h2 class="card-title">الباقة المتقدمة — ١,٢٥٠ EGP</h2>
+                <div class="price">٥٠٠ ج.م</div>
+                <p class="card-desc">مناسبة للفرق التي تحتاج مراجعة تلقائية في GitHub Actions وربط مباشر مع Claude Code عبر أداة MCP.</p>
+              </article>
+            </div>
+            <p class="inline-note"><strong>ملاحظة هامة:</strong> <span>تقدر تتواصل معانا على الرقم <bdi dir="ltr">+20 100 555 0199</bdi> أو تشغل الأداة مباشرة على مشروعك الحالي بدون أي إعدادات إضافية.</span></p>
+            <pre dir="ltr"><code>uv tool install git+https://github.com/mellow-sh/domguard.git@v0.2.1
+domguard install-browsers
+domguard check ./dist</code></pre>
+            <div class="table-wrap"><table>
+              <thead><tr><th>الباقة</th><th>السعر</th><th>نسبة التوافر</th></tr></thead>
+              <tbody>
+                <tr><td><span>الأساسية</span></td><td><span>250 ج.م</span></td><td><span>99.95%</span></td></tr>
+                <tr><td><span>الشركات</span></td><td><span>1,250 EGP</span></td><td><span>٩٩٪</span></td></tr>
+              </tbody>
+            </table></div>
+          </main>
+          <div class="mob-cta"><span>250 ج.م / شهر</span><a href="#buy">اشترك الآن</a></div>
+        </body></html>""",
+        encoding="utf-8",
+    )
+    rep_clean = check_page(clean_ar, viewports=[(1440, 900), (1024, 768), (390, 844)])
+    assert rep_clean.error_count == 0, f"Unexpected errors on clean AR SaaS: {rep_clean.findings}"
+    assert rep_clean.warn_count == 0, f"Unexpected warnings on clean AR SaaS: {rep_clean.findings}"
+
+    # Negative-X bleed on Arabic RTL mobile (390x844) must be caught.
+    bleed_ar = tmp_path / "bleed_ar.html"
+    bleed_ar.write_text(
+        """<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><style>
+          body { margin: 0; background: #fff; color: #111; font-family: system-ui, sans-serif; }
+          .bleed { width: 520px; background: #f1f5f9; padding: 16px; }
+        </style></head><body><div class="bleed">عنصر عربي عريض يخرج خارج الشاشة ناحية اليسار على الموبايل</div></body></html>""",
+        encoding="utf-8",
+    )
+    rep_bleed = check_page(bleed_ar, viewports=[(390, 844)])
+    assert not rep_bleed.ok(), rep_bleed.findings
+    assert any(f.rule in {"HORIZONTAL_VIEWPORT_OVERFLOW", "RTL_BIDI_OVERFLOW"} for f in rep_bleed.findings), rep_bleed.findings
+
+
+def test_review2_gradients_opacity_single_alpha_scale_rtl_clip_and_mobile_leak(tmp_path: Path) -> None:
+    words45 = " ".join(f"item{i}" for i in range(45))
+    html = f"""<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><style>
+      body {{ margin: 0; background: #fff; color: #111; font-family: system-ui, sans-serif; }}
+      .transp-grad {{ background: linear-gradient(to bottom, transparent, #0f172a); color: #fff; padding: 16px; }}
+      .half-grad {{ background: linear-gradient(90deg, #0f172a, #e2e8f0); color: #fff; padding: 16px; }}
+      .scrim-ok {{ background-image: linear-gradient(rgba(0,0,0,0.75), rgba(0,0,0,0.75)), linear-gradient(#fff, #fff); color: #fff; padding: 16px; }}
+      .op-parent {{ opacity: 0.15; }}
+      .op-child {{ background: #000; color: #fff; padding: 8px; }}
+      .ghost-once {{ color: rgba(0, 0, 0, 0.04); }}
+      .standalone-scale {{ scale: 0; }}
+      .scale-z {{ transform: scale3d(1, 1, 0); }}
+      .rtl-blob-wrap {{ position: relative; overflow: hidden; padding: 16px; }}
+      .rtl-blob {{ position: absolute; left: -64px; top: -16px; width: 160px; height: 160px; background: rgba(16,185,129,0.2); border-radius: 999px; }}
+      .mob-only {{ display: none; }}
+      @media (max-width: 480px) {{ .mob-only {{ display: block; }} }}
+    </style></head><body>
+      <section class="transp-grad"><p>نص أبيض على تدرج شفاف</p></section>
+      <section class="half-grad"><p>نص أبيض على نصف فاتح</p></section>
+      <section class="scrim-ok"><p>نص أبيض فوق طبقة تعتيم داكنة</p></section>
+      <div class="op-parent"><p class="op-child">مخفي بشفافية الأب</p></div>
+      <p class="ghost-once">شفافية منخفضة جداً مرة واحدة</p>
+      <div class="standalone-scale"><p>{words45}</p></div>
+      <div class="scale-z"><p>مرئي بالكامل لأن المحور Z فقط</p></div>
+      <section dir="rtl" class="rtl-blob-wrap"><div class="rtl-blob"></div><h1>عنوان عربي سليم</h1></section>
+      <div class="mob-only">خطأ موبايل: [object Object]</div>
+    </body></html>"""
+    p = tmp_path / "r2.html"
+    p.write_text(html, encoding="utf-8")
+    rep = check_page(p, viewports=[(1440, 900), (390, 844)])
+
+    wcag_sels = " | ".join(f.selector for f in rep.findings if f.rule == "WCAG_CONTRAST_FAIL")
+    assert "transp-grad" in wcag_sels, rep.findings
+    assert "half-grad" in wcag_sels, rep.findings
+    assert "op-child" in wcag_sels, rep.findings
+    assert "scrim-ok" not in wcag_sels, rep.findings
+
+    # R2 P1 #3: ghost-once emits EXACTLY ONE ANTI_CLOAKING_HIDDEN_TEXT per viewport (not duplicated).
+    ghost_1440 = [f for f in rep.findings if f.rule == "ANTI_CLOAKING_HIDDEN_TEXT" and f.viewport == "1440x900" and "ghost-once" in f.selector]
+    assert len(ghost_1440) == 1, ghost_1440
+
+    # R2 P1 #4: standalone scale:0 caught; scale3d(1,1,0) NOT falsely flagged.
+    cloak_sels = " | ".join(f.selector for f in rep.findings if f.rule == "ANTI_CLOAKING_HIDDEN_TEXT")
+    assert "standalone-scale" in cloak_sels, rep.findings
+    assert "scale-z" not in cloak_sels, rep.findings
+
+    # R2 P1 #5: overflow-hidden decorative blob does NOT trigger RTL_BIDI_OVERFLOW / ELEMENT_HORIZONTAL_CLIP.
+    assert not any(f.rule in {"RTL_BIDI_OVERFLOW", "ELEMENT_HORIZONTAL_CLIP"} and "rtl-blob" in f.selector for f in rep.findings), rep.findings
+
+    # R2 P1 #7: mobile-only md:hidden debug leak caught at 390x844.
+    assert any(f.rule == "RAW_DEBUG_TOKEN_LEAK" and f.viewport == "390x844" and "[object Object]" in f.message for f in rep.findings), rep.findings
+
+    # R2 P1 #7 (2nd half): broken.html emits BOTH [object Object] and ErrQueueTimeout from the same 40-char snippet.
+    rep_brk = check_page(EXAMPLES_DIR / "broken.html", viewports=[(1440, 900)])
+    dbg_msgs = " | ".join(f.message for f in rep_brk.findings if f.rule == "RAW_DEBUG_TOKEN_LEAK")
+    assert "[object Object]" in dbg_msgs and "ErrQueueTimeout" in dbg_msgs, dbg_msgs

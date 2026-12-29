@@ -29,7 +29,7 @@ def _run_cli(*args: str, env_extra: dict[str, str] | None = None) -> subprocess.
 def test_cli_version_and_missing_file_fault_anatomy() -> None:
     ver = _run_cli("--version")
     assert ver.returncode == 0
-    assert ver.stdout.strip() == "domguard 0.2.0"
+    assert ver.stdout.strip() == "domguard 0.2.1"
     assert ver.stderr == ""
 
     miss = _run_cli("check", "does-not-exist-12345.html")
@@ -101,3 +101,64 @@ def test_github_property_escaping_and_http_offline_routed_baseline(tmp_path: Pat
     assert "OFFLINE_ASSET_LEAK" in rules
     assert "RAW_DEBUG_TOKEN_LEAK" in rules
     assert "FACT_DROPPED" in rules
+
+
+def test_cli_hook_install_browsers_no_allow_external_and_github_file_path(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock, patch
+
+    from domguard.cli import _run_install_browsers
+
+    # install-browsers invokes python -m playwright install chromium inside own env.
+    with patch("domguard.cli.subprocess.run", return_value=MagicMock(returncode=0)) as mock_run:
+        assert _run_install_browsers(with_deps=False) == 0
+        args_called = mock_run.call_args.args[0]
+        assert args_called == [sys.executable, "-m", "playwright", "install", "chromium"]
+
+    # Claude Code PostToolUse hook: exit 0 clean, exit 2 + stderr on fail, exit 0 non-HTML.
+    def _run_hook(file_path: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "domguard.cli", "hook"],
+            input=json.dumps({"tool_input": {"file_path": file_path}}),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+
+    assert _run_hook(str(EXAMPLES_DIR / "baseline.html")).returncode == 0
+    assert _run_hook("src/app.py").returncode == 0
+    bad_hook = _run_hook(str(EXAMPLES_DIR / "broken.html"))
+    assert bad_hook.returncode == 2
+    assert "FAIL:" in bad_hook.stderr
+
+    # --format github preserves relative path instead of basename.
+    repo_root = Path(__file__).resolve().parents[1]
+    gh = subprocess.run(
+        [sys.executable, "-m", "domguard.cli", "check", "examples/broken_agent_edit/broken.html", "--format", "github", "--viewports", "1440x900"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    assert gh.returncode == 1
+    assert "file=examples/broken_agent_edit/broken.html" in gh.stdout
+
+    # --no-allow-external is accepted and enforced on HTTP targets.
+    site = tmp_path / "no_ext"
+    site.mkdir()
+    (site / "index.html").write_text(
+        "<!DOCTYPE html><html><head><link rel='stylesheet' href='https://evil.example.invalid/x.css'></head><body><p>ok</p></body></html>",
+        encoding="utf-8",
+    )
+    from domguard.physics import _ephemeral_http_server
+
+    with _ephemeral_http_server(site) as base_url:
+        res_no_ext = _run_cli("check", f"{base_url}/index.html", "--no-allow-external", "--viewports", "1440x900")
+        assert res_no_ext.returncode == 0
+
+    # --entry rejected on non-directory target.
+    res_bad_entry = _run_cli("check", str(EXAMPLES_DIR / "baseline.html"), "--entry", "other.html")
+    assert res_bad_entry.returncode == 2

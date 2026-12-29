@@ -28,9 +28,9 @@ inputs:
     required: false
     default: "false"
   allow-external:
-    description: "Allow external CDN/font/image fetches during HTTP checks."
+    description: "Allow or disallow external CDN/font/image fetches ('true' or 'false'; empty uses domguard default: false for local paths, true for http(s) URLs)."
     required: false
-    default: "false"
+    default: ""
   strict:
     description: "Fail the action on warnings as well as errors."
     required: false
@@ -48,9 +48,9 @@ inputs:
     required: false
     default: "3.12"
   version:
-    description: "domguard package version or git ref to install (e.g. v0.2.0, main)."
+    description: "domguard package version or git ref to install (e.g. v0.2.1, main)."
     required: false
-    default: "v0.2.0"
+    default: "v0.2.1"
 
 runs:
   using: "composite"
@@ -68,7 +68,7 @@ runs:
       run: |
         set -euo pipefail
         python -m pip install --upgrade pip
-        if [ -f "pyproject.toml" ] && grep -q 'name = "domguard"' pyproject.toml; then
+        if [ -f "pyproject.toml" ] && python -c "import tomllib, sys; sys.exit(0 if tomllib.load(open('pyproject.toml','rb')).get('project',{}).get('name')=='domguard' else 1)"; then
           python -m pip install .
         else
           python -m pip install "git+https://github.com/mellow-sh/domguard.git@${DG_VERSION}"
@@ -137,6 +137,8 @@ runs:
         fi
         if [ "${DG_ALLOW_EXTERNAL}" = "true" ]; then
           ARGS+=(--allow-external)
+        elif [ "${DG_ALLOW_EXTERNAL}" = "false" ]; then
+          ARGS+=(--no-allow-external)
         fi
         if [ "${DG_STRICT}" = "true" ]; then
           ARGS+=(--strict)

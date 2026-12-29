@@ -15,14 +15,15 @@ This tool loads each page in Chromium at desktop, tablet, and phone viewports (`
 Requires Python 3.11 or newer.
 
 ```sh
-uv tool install git+https://github.com/mellow-sh/domguard.git@v0.2.0
-playwright install chromium
+uv tool install git+https://github.com/mellow-sh/domguard.git@v0.2.1
+domguard install-browsers
 ```
 
 Or run it directly without installing globally:
 
 ```sh
-uvx --from git+https://github.com/mellow-sh/domguard.git@v0.2.0 domguard check ./dist
+uvx --from git+https://github.com/mellow-sh/domguard.git@v0.2.1 domguard install-browsers
+uvx --from git+https://github.com/mellow-sh/domguard.git@v0.2.1 domguard check ./dist
 ```
 
 To work on this repo locally:
@@ -78,7 +79,7 @@ domguard diff docs/old.md docs/new.md --require "SLA-24h"
 | `ANTI_CLOAKING_HIDDEN_TEXT` | error | Visible text uses `opacity < 0.05` or `font-size < 1px`, or hidden/collapsed/offscreen containers conceal 40+ words (ignoring `<template>` and wired `sr-only`/disclosure controls), or baseline facts were demoted into closed `<details>`/`<dialog>` or hidden DOM. |
 | `WCAG_CONTRAST_FAIL` | error | Alpha-composited sRGB contrast falls below 4.5:1 for normal text or 3.0:1 for large text. Parses `rgb()`, `rgba()`, `hsl()`, `oklch()`, `lab()`, and `color()`. |
 | `BROKEN_IMAGE` | error | Visible `<img>` finished loading with `naturalWidth === 0`. Skips external images blocked by local isolation. |
-| `IMAGE_ASPECT_DISTORTED` | warn | Visible `<img>` (`object-fit` unset/`fill`/`none`) distorts natural aspect ratio by more than 18%. |
+| `IMAGE_ASPECT_DISTORTED` | warn | Visible `<img>` (`object-fit` unset/`fill`) distorts natural aspect ratio by more than 18%. |
 | `MOBILE_LAYOUT_SHIFT_CLS` | error / warn | Mobile (`vw <= 480`) Cumulative Layout Shift exceeds `0.25` (error) or `0.10` (warn). |
 | `MOBILE_TAP_TARGET_SMALL` | warn | Interactive mobile control is smaller than `24x24px` (WCAG 2.2 AA SC 2.5.8; inline prose links exempt). |
 | `MOBILE_TAP_TARGET_OVERLAP` | error | Two non-nested mobile tap targets overlap by more than `4x4px`. |
@@ -114,7 +115,7 @@ domguard diff docs/old.md docs/new.md --require "SLA-24h"
 
 ## Claude Code hook
 
-Copy [`examples/claude_code_hook.json`](examples/claude_code_hook.json) into your project settings to run the check automatically whenever Claude Code edits an HTML file (requires `python` on `PATH` and `playwright install chromium`).
+Copy [`examples/claude_code_hook.json`](examples/claude_code_hook.json) into your project settings to run `domguard hook` automatically whenever Claude Code edits an HTML file (exits `2` with findings on `stderr` on blocking errors after `uv tool install` and `domguard install-browsers`).
 
 ## MCP server
 
@@ -134,7 +135,7 @@ The CLI also includes a stdio JSON-RPC 2.0 server with two tools: `domguard_chec
 ## GitHub Action
 
 ```yaml
-- uses: mellow-sh/domguard@v0.2.0
+- uses: mellow-sh/domguard@v0.2.1
   with:
     target: ./dist
     viewports: 1440x900,1024x768,390x844

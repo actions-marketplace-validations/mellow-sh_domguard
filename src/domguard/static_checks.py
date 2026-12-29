@@ -7,10 +7,10 @@ from typing import Any
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
-from domguard.facts import extract_hidden_selectors, has_hidden_ancestor
+from domguard.facts import extract_hidden_selector_props, inspect_and_sanitize_unicode, is_hidden_node
 from domguard.types import Finding
 
-_SKIP_ANCESTORS = frozenset({"script", "style", "svg", "template", "noscript", "code", "pre", "kbd", "samp"})
+_SKIP_TAGS = frozenset({"script", "style", "svg", "template", "noscript", "code", "pre", "kbd", "samp"})
 
 RAW_DEBUG_TOKEN_RE = re.compile(
     r"(?:\[object Object\]|"
@@ -20,25 +20,6 @@ RAW_DEBUG_TOKEN_RE = re.compile(
     r"\bNaN\b|"
     r"\bundefined\b)"
 )
-
-
-def _iter_direct_text_nodes(node: Any) -> list[Any]:
-    out = []
-    cur = node.child
-    while cur is not None:
-        if cur.tag == "-text":
-            out.append(cur)
-        cur = cur.next
-    return out
-
-
-def _has_ancestor(node: Any, tags: frozenset[str]) -> bool:
-    cur = node.parent
-    while cur is not None:
-        if (cur.tag or "").lower() in tags:
-            return True
-        cur = cur.parent
-    return False
 
 
 def _node_selector_hint(node: Any) -> str:
@@ -58,34 +39,47 @@ def check_debug_token_leaks(html_text: str, *, target: str) -> list[Finding]:
     findings: list[Finding] = []
     seen: set[tuple[str, str]] = set()
     tree = HTMLParser(html_text)
-    hidden_classes, hidden_ids = extract_hidden_selectors(tree)
+    hidden_classes, hidden_ids = extract_hidden_selector_props(tree)
+    root = tree.body or tree.root
+    if root is None:
+        return findings
 
-    for node in tree.css("p, li, td, th, span, div, h1, h2, h3, h4, h5, h6, button, a, label, [role='tab'], figcaption, strong, b, em, i, small, mark, dd, dt, blockquote, summary, cite, time"):
-        if _has_ancestor(node, _SKIP_ANCESTORS):
-            continue
-        if has_hidden_ancestor(node, hidden_classes, hidden_ids):
-            continue
-        direct = "".join(ch.text_content or "" for ch in _iter_direct_text_nodes(node)).strip()
-        if not direct:
-            continue
-        for m in RAW_DEBUG_TOKEN_RE.finditer(direct):
-            tok = m.group(0)
-            # Allow normal prose sentences discussing 'undefined' conceptually (e.g. docs).
-            if tok == "undefined" and len(direct.split()) >= 6:
-                continue
-            key = (tok, direct[:60])
-            if key in seen:
-                continue
-            seen.add(key)
-            findings.append(
-                Finding(
-                    rule="RAW_DEBUG_TOKEN_LEAK",
-                    severity="error",
-                    target=target,
-                    selector=_node_selector_hint(node),
-                    snippet=direct[:100],
-                    message=f"Raw runtime/debug token leaked in visible UI outside <code>: {tok!r}.",
-                )
-            )
+    def _walk(node: Any) -> None:
+        tag = (node.tag or "").lower()
+        if not tag or tag.startswith("-"):
+            return
+        if tag in _SKIP_TAGS:
+            return
+        if is_hidden_node(node, hidden_classes, hidden_ids):
+            return
+        cur = node.child
+        while cur is not None:
+            ctag = (cur.tag or "").lower()
+            if ctag == "-text":
+                # Check each direct text node independently so inline children cannot fuse phantom tokens.
+                chunk = inspect_and_sanitize_unicode(cur.text_content or "").strip()
+                if chunk:
+                    for m in RAW_DEBUG_TOKEN_RE.finditer(chunk):
+                        tok = m.group(0)
+                        if tok == "undefined" and len(chunk.split()) >= 6:
+                            continue
+                        key = (tok, chunk[:60])
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        findings.append(
+                            Finding(
+                                rule="RAW_DEBUG_TOKEN_LEAK",
+                                severity="error",
+                                target=target,
+                                selector=_node_selector_hint(node),
+                                snippet=chunk[:100],
+                                message=f"Raw runtime/debug token leaked in visible UI outside <code>: {tok!r}.",
+                            )
+                        )
+            elif not ctag.startswith("-"):
+                _walk(cur)
+            cur = cur.next
 
+    _walk(root)
     return findings

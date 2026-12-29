@@ -124,3 +124,24 @@ def test_mcp_protocol_validation_and_utf8_output(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
     parsed = json.loads(proc.stdout.decode("utf-8").strip())
     assert "→ ✓ مرحبا" in parsed["result"]["content"][0]["text"]
+
+
+def test_mcp_strict_bool_and_int_validation() -> None:
+    from domguard.mcp_server import handle_message
+
+    for bad_args in (
+        {"target": "index.html", "allow_external": "false"},
+        {"target": "index.html", "interactive": "false"},
+        {"target": "index.html", "offline": 1},
+        {"target": "index.html", "cloak_min_words": -1},
+        {"target": "index.html", "viewports": [[True, 900]]},
+        {"target": "index.html", "viewports": [[100000, 900]]},
+        {"target": "https://example.com", "entry_paths": ["a.html"]},
+    ):
+        resp = handle_message({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {"name": "domguard_check", "arguments": bad_args},
+        })
+        assert resp is not None and resp["result"]["isError"] is True, f"Expected error for {bad_args}"

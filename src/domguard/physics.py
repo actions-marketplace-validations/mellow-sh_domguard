@@ -18,1338 +18,36 @@ from urllib.request import url2pathname
 from coloraide import Color
 from playwright.sync_api import sync_playwright
 
-from domguard.facts import detect_baseline_demoted_html_tokens, diff_facts
+from domguard._dom_scripts import (
+    _CLS_INIT_JS,
+    _DEMOTED_RECHECK_JS,
+    _DOM_AUDIT_JS,
+    _INTERACTIVE_COLLECT_JS,
+    _MODAL_OCCLUSION_JS,
+)
+from domguard.facts import (
+    detect_demoted_from_rendered,
+    diff_facts,
+    diff_rendered_facts,
+)
 from domguard.static_checks import check_debug_token_leaks
 from domguard.types import CheckReport, DEFAULT_VIEWPORTS, Finding, Viewport
 
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _MAX_REDIRECT_HOPS = 5
-
-_CLS_INIT_JS = r"""
-(() => {
-  window.__domguardCls = 0;
-  try {
-    if (typeof PerformanceObserver !== 'undefined') {
-      const po = new PerformanceObserver((list) => {
-        for (const entry of list.getEntries()) {
-          if (!entry.hadRecentInput && typeof entry.value === 'number' && Number.isFinite(entry.value)) {
-            window.__domguardCls += entry.value;
-          }
-        }
-      });
-      po.observe({ type: 'layout-shift', buffered: true });
-      window.__domguardClsObserver = po;
-    }
-  } catch (_e) {}
-})();
-"""
-
-# Single-pass computed-DOM probe spanning light DOM and open Shadow DOM (uses getComputedStyle only).
-_DOM_AUDIT_JS = r"""
-async (opts) => {
-  const cfg = opts || {};
-  const cloakMinWords = typeof cfg.cloakMinWords === 'number' ? cfg.cloakMinWords : 40;
-  const demotedTokens = Array.isArray(cfg.demotedTokens)
-    ? cfg.demotedTokens.filter((t) => typeof t === 'string' && t.length > 0)
-    : [];
-  const vw = document.documentElement.clientWidth || window.innerWidth;
-  const vh = document.documentElement.clientHeight || window.innerHeight;
-  const scrollW = document.documentElement.scrollWidth;
-  const scrollH = document.documentElement.scrollHeight;
-  const checkMobile = cfg.checkMobile !== undefined ? Boolean(cfg.checkMobile) : (vw <= 480);
-  const checkRtlOpt = cfg.checkRtl !== undefined ? Boolean(cfg.checkRtl) : true;
-  const checkTable = cfg.checkTable !== undefined ? Boolean(cfg.checkTable) : true;
-
-  // Traverse light DOM + open Shadow DOM roots recursively in a single pass.
-  const all = [];
-  const collectAll = (root) => {
-    const nodes = root.querySelectorAll('*');
-    for (const el of nodes) {
-      all.push(el);
-      if (el.shadowRoot) {
-        collectAll(el.shadowRoot);
-      }
-    }
-  };
-  collectAll(document);
-
-  // Bounded wait for visible images across light + shadow DOM so naturalWidth reflects load status.
-  const imgs = all.filter((el) => el.tagName && el.tagName.toLowerCase() === 'img');
-  await Promise.all(imgs.map((img) => {
-    if (img.complete) return Promise.resolve();
-    return new Promise((resolve) => {
-      const timer = setTimeout(resolve, 2000);
-      const done = () => { clearTimeout(timer); resolve(); };
-      img.addEventListener('load', done, { once: true });
-      img.addEventListener('error', done, { once: true });
-    });
-  }));
-
-  const parentOf = (el) => {
-    if (!el) return null;
-    if (el.parentElement) return el.parentElement;
-    const root = el.getRootNode ? el.getRootNode() : null;
-    return (root && root.host) ? root.host : null;
-  };
-
-  const closestAny = (el, selector) => {
-    let cur = el;
-    while (cur && cur.nodeType === 1) {
-      try {
-        if (cur.matches(selector)) return cur;
-      } catch (_e) {}
-      cur = parentOf(cur);
-    }
-    return null;
-  };
-
-  const localSelector = (el) => {
-    if (!el || el.nodeType !== 1) return '';
-    if (el.id) return `#${el.id}`;
-    const parts = [];
-    let cur = el;
-    while (cur && cur.nodeType === 1 && parts.length < 4) {
-      const tag = cur.tagName.toLowerCase();
-      if (tag === 'html' || tag === 'body') {
-        parts.unshift(tag);
-        break;
-      }
-      if (cur.id) {
-        parts.unshift(`#${cur.id}`);
-        break;
-      }
-      let seg = tag;
-      const clsList = (cur.className && typeof cur.className === 'string')
-        ? cur.className.trim().split(/\s+/).filter(Boolean).slice(0, 2)
-        : [];
-      if (clsList.length > 0) seg += '.' + clsList.join('.');
-      const parent = cur.parentElement;
-      if (parent) {
-        const sameTag = Array.from(parent.children).filter((c) => c.tagName === cur.tagName);
-        if (sameTag.length > 1) seg += `:nth-of-type(${sameTag.indexOf(cur) + 1})`;
-      }
-      parts.unshift(seg);
-      if (!parent) break;
-      cur = parent;
-    }
-    return parts.join(' > ');
-  };
-
-  const cssSelector = (el) => {
-    if (!el || el.nodeType !== 1) return '';
-    const chains = [];
-    let cur = el;
-    let guard = 0;
-    while (cur && cur.nodeType === 1 && guard < 6) {
-      chains.unshift(localSelector(cur));
-      const root = cur.getRootNode ? cur.getRootNode() : null;
-      cur = (root && root.host) ? root.host : null;
-      guard++;
-    }
-    return chains.join(' >>> ');
-  };
-
-  const isClipPathCollapsed = (cs) => {
-    const raw = String((cs && cs.clipPath) || '').trim().toLowerCase();
-    if (!raw || raw === 'none') return false;
-    const mIns = raw.match(/^inset\(([^)]+)\)/);
-    if (mIns) {
-      const args = mIns[1].split(/\s+round\s+/)[0].trim().split(/\s+/).filter(Boolean);
-      const pct = (s) => {
-        const m = String(s || '').match(/^(-?\d+(?:\.\d+)?)%$/);
-        return m ? parseFloat(m[1]) : 0;
-      };
-      const t = args.length >= 1 ? pct(args[0]) : 0;
-      const r = args.length >= 2 ? pct(args[1]) : t;
-      const b = args.length >= 3 ? pct(args[2]) : t;
-      const l = args.length >= 4 ? pct(args[3]) : r;
-      if ((t + b) >= 100 || (l + r) >= 100) return true;
-    }
-    if (/^circle\(\s*0(?:\.0+)?(?:px|%)?(?:\s|\)|$)/.test(raw)) return true;
-    if (/^polygon\(\s*0(?:px|%)?\s+0(?:px|%)?(?:\s*,\s*0(?:px|%)?\s+0(?:px|%)?){2,}\s*\)$/.test(raw)) return true;
-    return false;
-  };
-
-  const isClipRectCollapsed = (cs) => {
-    const raw = String((cs && cs.clip) || '').trim();
-    return /^rect\(\s*0(?:px)?\s*,\s*0(?:px)?\s*,\s*0(?:px)?\s*,\s*0(?:px)?\s*\)$/i.test(raw);
-  };
-
-  const isTinyOverflowClipped = (cs) => {
-    if (!cs) return false;
-    const w = parseFloat(cs.width);
-    const h = parseFloat(cs.height);
-    if (Number.isNaN(w) || Number.isNaN(h) || w > 1 || h > 1) return false;
-    const ov = String(cs.overflow || '').toLowerCase();
-    const ovX = String(cs.overflowX || ov).toLowerCase();
-    const ovY = String(cs.overflowY || ov).toLowerCase();
-    return (
-      ov === 'hidden' ||
-      ov === 'clip' ||
-      ((ovX === 'hidden' || ovX === 'clip') && (ovY === 'hidden' || ovY === 'clip'))
-    );
-  };
-
-  const isVisuallyClipped = (cs) => (
-    isClipRectCollapsed(cs) || isClipPathCollapsed(cs) || isTinyOverflowClipped(cs)
-  );
-
-  const isSrOnly = (el) => {
-    if (!el || el.nodeType !== 1) return false;
-    const cls = (el.className && typeof el.className === 'string') ? el.className : '';
-    if (/\bsr-only\b|\bvisually-hidden\b|\bscreen-reader-text\b/.test(cls)) return true;
-    const cs = getComputedStyle(el);
-    return isVisuallyClipped(cs);
-  };
-
-  const hasSrOnlyAncestor = (el) => {
-    let cur = el;
-    while (cur && cur.nodeType === 1) {
-      if (isSrOnly(cur)) return true;
-      cur = parentOf(cur);
-    }
-    return false;
-  };
-
-  const isEffectivelyVisible = (el) => {
-    let cur = el;
-    while (cur && cur.nodeType === 1) {
-      const cs = getComputedStyle(cur);
-      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
-      cur = parentOf(cur);
-    }
-    return true;
-  };
-
-  const isHiddenAncestor = (el) => {
-    let cur = el;
-    while (cur && cur.nodeType === 1) {
-      if (
-        cur.hasAttribute('hidden') ||
-        cur.hasAttribute('inert') ||
-        String(cur.getAttribute('aria-hidden') || '').trim().toLowerCase() === 'true'
-      ) {
-        return true;
-      }
-      cur = parentOf(cur);
-    }
-    return false;
-  };
-
-  const effectiveOpacity = (el) => {
-    let op = 1.0;
-    let cur = el;
-    while (cur && cur.nodeType === 1) {
-      const v = parseFloat(getComputedStyle(cur).opacity);
-      if (!Number.isNaN(v)) op *= v;
-      cur = parentOf(cur);
-    }
-    return op;
-  };
-
-  const collectBgLayers = (el) => {
-    const layers = [];
-    let cur = el;
-    while (cur && cur.nodeType === 1) {
-      const raw = getComputedStyle(cur).backgroundColor;
-      if (raw && raw !== 'transparent') {
-        layers.push(raw);
-        if (/^rgb\(\s*[\d.]+\s*,\s*[\d.]+\s*,\s*[\d.]+\s*\)$/i.test(raw.trim())) {
-          break;
-        }
-      }
-      cur = parentOf(cur);
-    }
-    return layers;
-  };
-
-  const isScrollableXAncestor = (el) => {
-    let cur = parentOf(el);
-    while (cur && cur.nodeType === 1) {
-      const cs = getComputedStyle(cur);
-      if (cs.overflowX === 'auto' || cs.overflowX === 'scroll') return true;
-      cur = parentOf(cur);
-    }
-    return false;
-  };
-
-  const hasDirectText = (el) => {
-    for (const n of el.childNodes) {
-      if (n.nodeType === 3 && n.textContent.trim().length > 0) return true;
-    }
-    return false;
-  };
-
-  const directText = (el) => {
-    let s = '';
-    for (const n of el.childNodes) {
-      if (n.nodeType === 3) s += n.textContent || '';
-    }
-    return s.trim();
-  };
-
-  const isClippedByOverflowAncestor = (node) => {
-    if (!node || node.nodeType !== 1) return false;
-    const nr = node.getBoundingClientRect();
-    let visLeft = nr.left;
-    let visTop = nr.top;
-    let visRight = nr.right;
-    let visBottom = nr.bottom;
-    let curPos = (getComputedStyle(node).position || 'static').toLowerCase();
-    let anc = parentOf(node);
-    let guard = 0;
-    while (anc && anc.nodeType === 1 && anc.tagName.toLowerCase() !== 'body' && anc.tagName.toLowerCase() !== 'html' && guard < 40) {
-      const acs = getComputedStyle(anc);
-      const createsCB = (
-        (acs.transform && acs.transform !== 'none') ||
-        (acs.filter && acs.filter !== 'none') ||
-        (acs.perspective && acs.perspective !== 'none') ||
-        (acs.backdropFilter && acs.backdropFilter !== 'none') ||
-        /\b(?:paint|layout|strict|content)\b/.test(String(acs.contain || ''))
-      );
-      if (curPos === 'fixed' && !createsCB) {
-        anc = parentOf(anc);
-        guard++;
-        continue;
-      }
-      if (curPos === 'absolute' && (acs.position || 'static').toLowerCase() === 'static' && !createsCB) {
-        anc = parentOf(anc);
-        guard++;
-        continue;
-      }
-      const clipX = acs.overflowX === 'hidden' || acs.overflowX === 'clip';
-      const clipY = acs.overflowY === 'hidden' || acs.overflowY === 'clip';
-      if (clipX || clipY || isClipPathCollapsed(acs)) {
-        if (isClipPathCollapsed(acs)) return true;
-        const ar = anc.getBoundingClientRect();
-        if (clipX) {
-          visLeft = Math.max(visLeft, ar.left);
-          visRight = Math.min(visRight, ar.right);
-        }
-        if (clipY) {
-          visTop = Math.max(visTop, ar.top);
-          visBottom = Math.min(visBottom, ar.bottom);
-        }
-        if (visRight <= visLeft || visBottom <= visTop) return true;
-      }
-      curPos = (acs.position || 'static').toLowerCase();
-      anc = parentOf(anc);
-      guard++;
-    }
-    return false;
-  };
-
-  const isVisiblyRendered = (node) => {
-    if (!node || node.nodeType !== 1) return false;
-    if (!isEffectivelyVisible(node) || isHiddenAncestor(node) || hasSrOnlyAncestor(node)) return false;
-    if (effectiveOpacity(node) < 0.05) return false;
-    const r = node.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return false;
-    if (isClippedByOverflowAncestor(node)) return false;
-    const sx = window.scrollX || 0;
-    const sy = window.scrollY || 0;
-    const docLeft = r.left + sx;
-    const docTop = r.top + sy;
-    const docRight = r.right + sx;
-    const docBottom = r.bottom + sy;
-    const docW = Math.max(document.documentElement ? document.documentElement.scrollWidth : 0, window.innerWidth || 0);
-    const docH = Math.max(document.documentElement ? document.documentElement.scrollHeight : 0, window.innerHeight || 0);
-    if (docRight <= 0 || docBottom <= 0) return false;
-    if (docW > 0 && docLeft >= docW) return false;
-    if (docH > 0 && docTop >= docH) return false;
-    return true;
-  };
-
-  const escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-  const NON_PROSE_TEXT_TAGS = new Set(['script', 'style', 'template', 'svg', 'noscript', 'defs', 'head', 'meta', 'link', 'title']);
-  const NON_CLOAK_TAGS = new Set([
-    'html', 'body', 'script', 'style', 'noscript', 'template', 'svg', 'defs',
-    'head', 'meta', 'link', 'title', 'option', 'optgroup', 'datalist', 'br',
-    'hr', 'wbr', 'source', 'track', 'param', 'col', 'colgroup', 'area', 'base',
-    'embed', 'input', 'textarea', 'select', 'audio', 'video', 'canvas', 'iframe',
-    'object', 'picture', 'map',
-  ]);
-
-  const demotedRegexes = demotedTokens
-    .map((tok) => String(tok || '').trim())
-    .filter(Boolean)
-    .map((tok) => {
-      const pat = tok.split(/\s+/).map(escapeRe).join('\\s+');
-      return new RegExp(`(?<![A-Za-z0-9._-])${pat}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9])`);
-    });
-
-  const firstDirectSummary = (detailsEl) => {
-    for (const ch of detailsEl.children) {
-      if (ch.tagName && ch.tagName.toLowerCase() === 'summary') return ch;
-    }
-    return null;
-  };
-
-  const collectRawCodeText = (node, includeLinkHrefs, includeSrOnly = false) => {
-    let s = '';
-    const walkRaw = (cur) => {
-      if (!cur) return;
-      if (cur.nodeType === 3) {
-        if (cur.nodeValue) s += cur.nodeValue;
-        return;
-      }
-      if (cur.nodeType !== 1) return;
-      const t = cur.tagName ? cur.tagName.toLowerCase() : '';
-      if (NON_PROSE_TEXT_TAGS.has(t)) return;
-      if (!includeSrOnly && isSrOnly(cur)) return;
-      if (t === 'br') {
-        s += ' ';
-        return;
-      }
-      for (const ch of cur.childNodes) walkRaw(ch);
-      if (includeLinkHrefs && t === 'a') {
-        const href = (cur.getAttribute('href') || '').trim();
-        if (/^https?:\/\//i.test(href)) {
-          s += ' ' + href.replace(/[.,;:]+$/, '') + ' ';
-        }
-      }
-    };
-    walkRaw(node);
-    return s;
-  };
-
-  const BLOCK_SEP_TAGS = new Set([
-    'p', 'div', 'section', 'article', 'header', 'footer', 'main', 'aside', 'nav',
-    'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'ul', 'ol', 'tr', 'td', 'th',
-    'table', 'thead', 'tbody', 'tfoot', 'blockquote', 'figcaption', 'figure',
-    'dd', 'dt', 'dl', 'summary', 'details', 'dialog', 'pre', 'br', 'hr',
-  ]);
-
-  const cleanProseText = (node, skipDirectSummary = false, includeLinkHrefs = false, includeSrOnly = false) => {
-    if (!node) return '';
-    const sum = (skipDirectSummary && node.tagName && node.tagName.toLowerCase() === 'details')
-      ? firstDirectSummary(node)
-      : null;
-    const chunks = [];
-    const walk = (cur, isRoot) => {
-      if (!cur) return;
-      if (cur.nodeType === 3) {
-        if (cur.nodeValue) chunks.push(cur.nodeValue);
-        return;
-      }
-      if (cur.nodeType !== 1) return;
-      if (!isRoot && cur === sum) return;
-      const t = cur.tagName ? cur.tagName.toLowerCase() : '';
-      if (NON_PROSE_TEXT_TAGS.has(t)) return;
-      if (!includeSrOnly && !isRoot && isSrOnly(cur)) return;
-      if (t === 'br' || t === 'hr') {
-        chunks.push(' ');
-        return;
-      }
-      if (t === 'pre' || t === 'code' || t === 'kbd' || t === 'samp') {
-        const rawCode = collectRawCodeText(cur, includeLinkHrefs, includeSrOnly);
-        if (rawCode) {
-          if (t === 'pre') chunks.push(' ', rawCode, ' ');
-          else chunks.push(rawCode);
-        }
-        return;
-      }
-      const isBlk = !isRoot && BLOCK_SEP_TAGS.has(t);
-      if (isBlk) chunks.push(' ');
-      for (const ch of cur.childNodes) walk(ch, false);
-      if (includeLinkHrefs && t === 'a') {
-        const href = (cur.getAttribute('href') || '').trim();
-        if (/^https?:\/\//i.test(href)) {
-          chunks.push(' ', href.replace(/[.,;:]+$/, ''), ' ');
-        }
-      }
-      if (isBlk) chunks.push(' ');
-    };
-    walk(node, true);
-    return chunks.join('').replace(/\s+/g, ' ').trim();
-  };
-
-  const hasVisibleAccessibleLabel = (node) => {
-    if (!node || node.nodeType !== 1) return false;
-    // Handles font-size:0 whitespace-reset wrappers containing visible >= 1px child text.
-    const hasReadableInnerText = (root) => {
-      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-      let tn;
-      while ((tn = walker.nextNode())) {
-        if (!tn.nodeValue || !tn.nodeValue.trim()) continue;
-        const p = tn.parentElement;
-        if (!p || !isVisiblyRendered(p)) continue;
-        if (parseFloat(getComputedStyle(p).fontSize) >= 1.0) return true;
-      }
-      return false;
-    };
-    if (hasReadableInnerText(node)) return true;
-    const nTag = node.tagName ? node.tagName.toLowerCase() : '';
-    const nType = (node.getAttribute('type') || '').toLowerCase();
-    const nr = node.getBoundingClientRect();
-    if (nTag === 'input' && (nType === 'button' || nType === 'submit')) {
-      const val = (node.getAttribute('value') || node.value || '').trim();
-      if (val.length > 0 && nr.width >= 8 && nr.height >= 8 && parseFloat(getComputedStyle(node).fontSize) >= 1.0) {
-        return true;
-      }
-    }
-    const lb = (node.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean);
-    for (const refId of lb) {
-      const refEl = document.getElementById(refId);
-      if (!refEl || !isVisiblyRendered(refEl)) continue;
-      if (hasReadableInnerText(refEl)) return true;
-    }
-    const imgs = node.querySelectorAll('img[alt]');
-    for (const im of imgs) {
-      if (!isVisiblyRendered(im)) continue;
-      const alt = (im.getAttribute('alt') || '').trim();
-      const ir = im.getBoundingClientRect();
-      if (alt.length > 0 && ir.width >= 8 && ir.height >= 8 && (!im.complete || im.naturalWidth > 0)) {
-        return true;
-      }
-    }
-    const nodeLabel = (node.getAttribute('aria-label') || node.getAttribute('title') || '').trim();
-    const svgs = node.querySelectorAll('svg');
-    for (const sv of svgs) {
-      if (!isVisiblyRendered(sv)) continue;
-      const sr = sv.getBoundingClientRect();
-      if (sr.width < 8 || sr.height < 8) continue;
-      const svgLbl = (sv.getAttribute('aria-label') || '').trim();
-      if (svgLbl.length > 0 || hasReadableInnerText(sv) || nodeLabel.length > 0) {
-        return true;
-      }
-    }
-    if (nTag !== 'summary' && nodeLabel.length > 0 && nr.width >= 12 && nr.height >= 12) {
-      const bgImg = getComputedStyle(node).backgroundImage || '';
-      if (bgImg && bgImg !== 'none') return true;
-    }
-    return false;
-  };
-
-  const isOwnHidden = (node) => {
-    if (!node || node.nodeType !== 1) return false;
-    if (node.hasAttribute('hidden') || node.hasAttribute('inert')) return true;
-    if (String(node.getAttribute('aria-hidden') || '').trim().toLowerCase() === 'true') return true;
-    const cs = getComputedStyle(node);
-    return cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse';
-  };
-
-  const containsDemotedToken = (node) => {
-    if (!demotedRegexes.length || !node) return false;
-    const isDetails = Boolean(node.tagName && node.tagName.toLowerCase() === 'details');
-    const txt = cleanProseText(node, isDetails, true, true);
-    if (!txt) return false;
-    return demotedRegexes.some((re) => re.test(txt));
-  };
-
-  const hasVisibleTriggerReferencingId = (el, id, requireTabInTablist) => {
-    if (!id) return false;
-    const idRe = new RegExp(`['"#]${escapeRe(id)}['"\\s)]`);
-    if (requireTabInTablist) {
-      const labelledBy = (el.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean);
-      const tabs = all.filter((n) => (n.getAttribute('role') || '').toLowerCase() === 'tab');
-      for (const tab of tabs) {
-        if (!isVisiblyRendered(tab) || !hasVisibleAccessibleLabel(tab)) continue;
-        const tablist = closestAny(tab, '[role="tablist"]');
-        if (!tablist || !isVisiblyRendered(tablist)) continue;
-        const ctrl = (tab.getAttribute('aria-controls') || '').trim().split(/\s+/).filter(Boolean);
-        const href = (tab.getAttribute('href') || '').trim();
-        const dt = (tab.getAttribute('data-target') || '').trim();
-        const dbt = (tab.getAttribute('data-bs-target') || '').trim();
-        const dtab = (tab.getAttribute('data-tab') || '').trim();
-        if (
-          ctrl.includes(id) ||
-          href === `#${id}` ||
-          dt === `#${id}` || dt === id ||
-          dbt === `#${id}` || dbt === id ||
-          dtab === id ||
-          (tab.id && labelledBy.includes(tab.id))
-        ) {
-          return true;
-        }
-      }
-      return false;
-    }
-    const trigSel = 'button, a[href], summary, [role="button"], [role="tab"], [role="menuitem"], input[type="button"], input[type="submit"]';
-    const trigs = all.filter((n) => {
-      try { return n.matches(trigSel); } catch (_e) { return false; }
-    });
-    for (const trig of trigs) {
-      if (trig === el || el.contains(trig)) continue;
-      if (!isVisiblyRendered(trig) || !hasVisibleAccessibleLabel(trig)) continue;
-      const ctrl = (trig.getAttribute('aria-controls') || '').trim().split(/\s+/).filter(Boolean);
-      const pop = (trig.getAttribute('popovertarget') || '').trim();
-      const href = (trig.getAttribute('href') || '').trim();
-      const dt = (trig.getAttribute('data-target') || '').trim();
-      const dbt = (trig.getAttribute('data-bs-target') || '').trim();
-      const dmod = (trig.getAttribute('data-modal') || '').trim();
-      const ddrw = (trig.getAttribute('data-drawer') || '').trim();
-      const ddlg = (trig.getAttribute('data-dialog') || '').trim();
-      const dopn = (trig.getAttribute('data-open') || '').trim();
-      const oc = trig.getAttribute('onclick') || '';
-      if (
-        ctrl.includes(id) ||
-        pop === id ||
-        href === `#${id}` ||
-        dt === `#${id}` || dt === id ||
-        dbt === `#${id}` || dbt === id ||
-        dmod === id || ddrw === id || ddlg === id || dopn === id ||
-        (oc && idRe.test(oc))
-      ) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  const isReachableDisclosure = (el) => {
-    if (!el || el.nodeType !== 1) return false;
-    if (containsDemotedToken(el)) return false;
-    const tag = el.tagName.toLowerCase();
-    if (tag === 'template') return false;
-    if (tag === 'details') {
-      if (!isVisiblyRendered(el)) return false;
-      const sum = firstDirectSummary(el);
-      if (!sum || !isVisiblyRendered(sum)) return false;
-      return hasVisibleAccessibleLabel(sum);
-    }
-    const role = (el.getAttribute('role') || '').toLowerCase();
-    const cls = (el.className && typeof el.className === 'string') ? el.className : '';
-    if (role === 'tabpanel' || /\btab[-_]?panel\b/i.test(cls) || el.hasAttribute('data-panel')) {
-      return hasVisibleTriggerReferencingId(el, el.id || '', true);
-    }
-    if (
-      tag === 'dialog' ||
-      role === 'dialog' ||
-      role === 'menu' ||
-      role === 'listbox' ||
-      /\baccordion[-_]?panel\b|\bmodal\b|\bdrawer\b|\bpopover\b/i.test(cls)
-    ) {
-      return hasVisibleTriggerReferencingId(el, el.id || '', false);
-    }
-    return false;
-  };
-
-  const isOffscreenPositioned = (node) => {
-    const cs = getComputedStyle(node);
-    if (cs.position !== 'fixed' && cs.position !== 'absolute') return false;
-    const left = parseFloat(cs.left);
-    const top = parseFloat(cs.top);
-    return (!Number.isNaN(left) && left <= -500) || (!Number.isNaN(top) && top <= -500);
-  };
-
-  const isOffscreenCloaked = (el, cs, rect) => {
-    if (isOffscreenPositioned(el)) return true;
-    const indent = parseFloat(cs.textIndent);
-    if (!Number.isNaN(indent) && indent <= -500) return true;
-    const sx = window.scrollX || 0;
-    const sy = window.scrollY || 0;
-    if (rect.width > 0 && (rect.right + sx) <= 0) return true;
-    if (rect.height > 0 && (rect.bottom + sy) <= 0) return true;
-    return false;
-  };
-
-  const hasZeroOverflowAncestor = (node) => {
-    let cur = node;
-    let curPos = node ? (getComputedStyle(node).position || 'static').toLowerCase() : 'static';
-    let guard = 0;
-    while (cur && cur.nodeType === 1 && cur.tagName.toLowerCase() !== 'body' && guard < 40) {
-      const cs = getComputedStyle(cur);
-      const isSelf = cur === node;
-      const createsCB = (
-        (cs.transform && cs.transform !== 'none') ||
-        (cs.filter && cs.filter !== 'none') ||
-        (cs.perspective && cs.perspective !== 'none') ||
-        /\b(?:paint|layout|strict|content)\b/.test(String(cs.contain || ''))
-      );
-      if (isSelf || !((curPos === 'fixed' && !createsCB) || (curPos === 'absolute' && (cs.position || 'static').toLowerCase() === 'static' && !createsCB))) {
-        const clipY = cs.overflowY === 'hidden' || cs.overflowY === 'clip';
-        const clipX = cs.overflowX === 'hidden' || cs.overflowX === 'clip';
-        const hVal = parseFloat(cs.height);
-        const mhVal = parseFloat(cs.maxHeight);
-        const wVal = parseFloat(cs.width);
-        const mwVal = parseFloat(cs.maxWidth);
-        if (clipY && ((!Number.isNaN(hVal) && hVal <= 0) || (!Number.isNaN(mhVal) && mhVal <= 0))) return true;
-        if (clipX && ((!Number.isNaN(wVal) && wVal <= 0) || (!Number.isNaN(mwVal) && mwVal <= 0))) return true;
-        if (!isSelf) curPos = (cs.position || 'static').toLowerCase();
-      }
-      cur = parentOf(cur);
-      guard++;
-    }
-    return false;
-  };
-
-  const hasStructuralAccessibleLabel = (node) => {
-    if (!node || node.nodeType !== 1 || isOwnHidden(node) || hasSrOnlyAncestor(node) || isOffscreenPositioned(node) || hasZeroOverflowAncestor(node)) return false;
-    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
-    let tn;
-    while ((tn = walker.nextNode())) {
-      if (!tn.nodeValue || !tn.nodeValue.trim()) continue;
-      let p = tn.parentElement;
-      let hidden = false;
-      while (p && p !== parentOf(node)) {
-        if (isOwnHidden(p) || isSrOnly(p) || isOffscreenPositioned(p)) { hidden = true; break; }
-        p = parentOf(p);
-      }
-      if (hidden) continue;
-      const pe = tn.parentElement;
-      if (pe && parseFloat(getComputedStyle(pe).fontSize) >= 1.0 && effectiveOpacity(pe) >= 0.05) {
-        return true;
-      }
-    }
-    for (const im of node.querySelectorAll('img[alt]')) {
-      if (isOwnHidden(im) || hasSrOnlyAncestor(im) || isOffscreenPositioned(im)) continue;
-      if ((im.getAttribute('alt') || '').trim().length > 0 && (!im.complete || im.naturalWidth > 0)) {
-        return true;
-      }
-    }
-    for (const sv of node.querySelectorAll('svg[aria-label]')) {
-      if (isOwnHidden(sv) || hasSrOnlyAncestor(sv) || isOffscreenPositioned(sv)) continue;
-      if ((sv.getAttribute('aria-label') || '').trim().length > 0) return true;
-    }
-    return false;
-  };
-
-  const insideReachableDisclosure = (el) => {
-    let cur = parentOf(el);
-    while (cur && cur.nodeType === 1) {
-      if (cur.tagName.toLowerCase() === 'body') break;
-      if (isReachableDisclosure(cur)) return true;
-      cur = parentOf(cur);
-    }
-    return false;
-  };
-
-  const wiredAriaRefMap = new Map();
-  for (const refHost of all) {
-    const descAttr = refHost.getAttribute('aria-describedby') || '';
-    const lblAttr = refHost.getAttribute('aria-labelledby') || '';
-    const rawIds = `${descAttr} ${lblAttr}`.trim();
-    if (!rawIds || !isVisiblyRendered(refHost)) continue;
-    for (const refId of rawIds.split(/\s+/).filter(Boolean)) {
-      if (!wiredAriaRefMap.has(refId)) wiredAriaRefMap.set(refId, []);
-      wiredAriaRefMap.get(refId).push(refHost);
-    }
-  }
-
-  const isWiredA11yDescription = (el) => {
-    if (!el || el.nodeType !== 1) return false;
-    const t = el.tagName ? el.tagName.toLowerCase() : '';
-    if (t === 'caption') {
-      const tbl = closestAny(el, 'table');
-      return Boolean(tbl && isVisiblyRendered(tbl));
-    }
-    const eid = (el.id || '').trim();
-    if (!eid || !wiredAriaRefMap.has(eid)) return false;
-    return wiredAriaRefMap.get(eid).some((h) => h !== el && !el.contains(h));
-  };
-
-  const insideWiredA11yDescription = (el) => {
-    let cur = parentOf(el);
-    while (cur && cur.nodeType === 1) {
-      if (cur.tagName.toLowerCase() === 'body') break;
-      if (isWiredA11yDescription(cur)) return true;
-      cur = parentOf(cur);
-    }
-    return false;
-  };
-
-  const flaggedHidden = new Set();
-  const bodyText = (document.body ? document.body.innerText : '').slice(0, 200000);
-  const RTL_SCRIPT_RE = /[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F]/;
-  const LTR_MIXED_RE = /[A-Za-z0-9$€£%]|EGP|USD/;
-  const hasRtl = checkRtlOpt && (
-    document.dir === 'rtl' ||
-    document.documentElement.getAttribute('dir') === 'rtl' ||
-    all.some((e) => e.getAttribute && e.getAttribute('dir') === 'rtl') ||
-    RTL_SCRIPT_RE.test(bodyText)
-  );
-
-  const RAW_ENUM_RE = /(?:\[object Object\]|\bErr[A-Z][A-Za-z0-9]{2,}\b|\bSome\([^)\n]{1,40}\)|\bOk\([^)\n]{1,40}\)|\bNaN\b|\bundefined\b|\bnull\b)/;
-  const IEEE_FLOAT_RE = /\b\d+\.\d*(?:000000\d+|999999\d+)\b/;
-  const NUM_UNIT_RE = /(?:\d[\d,.]*\s?(?:%|ms|s|MB|KB|GB|MiB|GiB|px|Hz|EGP|USD|\$|€|£)|(?:\$|€|£)\d)/i;
-  const RIGHT_CHEVRON_RE = /[→›»➜]/;
-  const SKIP_TAGS = ['script', 'style', 'meta', 'link', 'head', 'title', 'noscript', 'template', 'svg'];
-
-  const cloaked = [];
-  const clipped = [];
-  const hOverflows = [];
-  const unlabelledClickables = [];
-  const brokenImages = [];
-  const contrastPairs = [];
-
-  const tapSmall = [];
-  const tapBoxes = [];
-  const distortedImages = [];
-
-  const rtlClipped = [];
-  const rtlOverflows = [];
-  const rtlMisaligned = [];
-
-  const tableDebugLeaks = [];
-  const tableIeeeLeaks = [];
-  const tableNumTruncated = [];
-  const tableUnscrollable = [];
-
-  for (const el of all) {
-    const tag = el.tagName.toLowerCase();
-    if (SKIP_TAGS.includes(tag)) continue;
-
-    const insideFlaggedHidden = (() => {
-      let c = parentOf(el);
-      while (c && c.nodeType === 1) {
-        if (flaggedHidden.has(c)) return true;
-        c = parentOf(c);
-      }
-      return false;
-    })();
-    if (insideFlaggedHidden) continue;
-
-    // Closed <details> bodies render 0x0 via UA slot assignment (not display:none); validate reachability directly.
-    if (tag === 'details' && !el.hasAttribute('open')) {
-      const demoted = containsDemotedToken(el);
-      const sum = firstDirectSummary(el);
-      const nestedReachable = (
-        !demoted
-        && !isOwnHidden(el)
-        && insideReachableDisclosure(el)
-        && Boolean(sum)
-        && !isOwnHidden(sum)
-        && hasStructuralAccessibleLabel(sum)
-      );
-      if (!isReachableDisclosure(el) && !nestedReachable) {
-        const vis = isVisiblyRendered(el);
-        const hText = cleanProseText(el, vis, false, true);
-        const hWords = hText ? hText.split(' ').length : 0;
-        if (hWords >= cloakMinWords || demoted) {
-          const snip = (hText || cleanProseText(el, vis, true, true)).slice(0, 60);
-          flaggedHidden.add(el);
-          cloaked.push({
-            tag,
-            kind: demoted ? 'demoted_baseline_fact' : 'display_hidden',
-            opacity: 0,
-            fontSize: 0,
-            words: hWords,
-            selector: cssSelector(el),
-            text: snip,
-          });
-        }
-      }
-      continue;
-    }
-
-    if (!isEffectivelyVisible(el) || isHiddenAncestor(el)) {
-      if (NON_CLOAK_TAGS.has(tag)) continue;
-      if (isReachableDisclosure(el)) continue;
-      const insideExempt = insideReachableDisclosure(el);
-      const ownHidden = isOwnHidden(el);
-      if (insideExempt && !ownHidden) continue;
-      const hText = cleanProseText(el, false, false, true);
-      const hWords = hText ? hText.split(' ').length : 0;
-      const demoted = containsDemotedToken(el);
-      if (hWords >= cloakMinWords || demoted) {
-        const snip = (hText || cleanProseText(el, false, true, true)).slice(0, 60);
-        flaggedHidden.add(el);
-        cloaked.push({
-          tag,
-          kind: demoted ? 'demoted_baseline_fact' : 'display_hidden',
-          opacity: 0,
-          fontSize: 0,
-          words: hWords,
-          selector: cssSelector(el),
-          text: snip,
-        });
-      }
-      continue;
-    }
-
-    const cs = getComputedStyle(el);
-    const rect = el.getBoundingClientRect();
-    const visuallyClipped = !NON_CLOAK_TAGS.has(tag) && isVisuallyClipped(cs);
-    const offscreenCloaked = !NON_CLOAK_TAGS.has(tag) && isOffscreenCloaked(el, cs, rect);
-    if (visuallyClipped || offscreenCloaked || (isSrOnly(el) && !NON_CLOAK_TAGS.has(tag))) {
-      const demoted = containsDemotedToken(el);
-      const exemptA11y = isWiredA11yDescription(el) || insideWiredA11yDescription(el);
-      const exemptDisclosure = isReachableDisclosure(el) || insideReachableDisclosure(el);
-      if (demoted || (!exemptA11y && !exemptDisclosure)) {
-        const hText = cleanProseText(el, false, false, true);
-        const hWords = hText ? hText.split(' ').length : 0;
-        if (demoted || hWords >= cloakMinWords) {
-          const snip = (hText || cleanProseText(el, false, true, true)).slice(0, 60);
-          flaggedHidden.add(el);
-          cloaked.push({
-            tag,
-            kind: demoted ? 'demoted_baseline_fact' : 'display_hidden',
-            opacity: 0,
-            fontSize: 0,
-            words: hWords,
-            selector: cssSelector(el),
-            text: snip,
-          });
-          continue;
-        }
-      }
-    }
-
-    // Anti-cloaking runs before zero-size box skip (sub-1px font-size can collapse rect.height to 0).
-    if (hasDirectText(el) && !isSrOnly(el)) {
-      const op = effectiveOpacity(el);
-      const fs = parseFloat(cs.fontSize);
-      if (op < 0.05 || fs < 1.0) {
-        cloaked.push({
-          tag,
-          kind: op < 0.05 ? 'opacity' : 'font_size',
-          opacity: Math.round(op * 1000) / 1000,
-          fontSize: fs,
-          selector: cssSelector(el),
-          text: (el.innerText || el.textContent || '').trim().slice(0, 60),
-        });
-      }
-    }
-
-    if (rect.width <= 0 || rect.height <= 0) {
-      if (
-        !NON_CLOAK_TAGS.has(tag)
-        && !isSrOnly(el)
-        && !isReachableDisclosure(el)
-        && !insideReachableDisclosure(el)
-        && (
-          ((cs.overflowY === 'hidden' || cs.overflowY === 'clip') && rect.height <= 0)
-          || ((cs.overflowX === 'hidden' || cs.overflowX === 'clip') && rect.width <= 0)
-        )
-      ) {
-        const hText = cleanProseText(el, false, false, true);
-        const hWords = hText ? hText.split(' ').length : 0;
-        const demoted = containsDemotedToken(el);
-        if (hWords >= cloakMinWords || demoted) {
-          const snip = (hText || cleanProseText(el, false, true, true)).slice(0, 60);
-          flaggedHidden.add(el);
-          cloaked.push({
-            tag,
-            kind: demoted ? 'demoted_baseline_fact' : 'display_hidden',
-            opacity: 0,
-            fontSize: 0,
-            words: hWords,
-            selector: cssSelector(el),
-            text: snip,
-          });
-        }
-      }
-      if (tag === 'img' && !isSrOnly(el)) {
-        const src = el.currentSrc || el.getAttribute('src') || '';
-        if (src && el.complete && el.naturalWidth === 0) {
-          brokenImages.push({ src, selector: cssSelector(el), alt: el.getAttribute('alt') || '' });
-        }
-      }
-      continue;
-    }
-
-    if (tag === 'img' && !isSrOnly(el)) {
-      const src = el.currentSrc || el.getAttribute('src') || '';
-      if (src && el.complete && el.naturalWidth === 0) {
-        brokenImages.push({ src, selector: cssSelector(el), alt: el.getAttribute('alt') || '' });
-      } else if (el.complete && el.naturalWidth >= 16 && el.naturalHeight >= 16 && rect.width >= 24 && rect.height >= 24) {
-        const fit = (cs.objectFit || '').toLowerCase();
-        if (fit === '' || fit === 'fill' || fit === 'none') {
-          const natRatio = el.naturalWidth / el.naturalHeight;
-          const renRatio = rect.width / rect.height;
-          const distort = Math.abs(natRatio / renRatio - 1.0);
-          if (distort > 0.18 && distortedImages.length < 8) {
-            distortedImages.push({
-              selector: cssSelector(el),
-              src: src.slice(0, 120),
-              natRatio: Math.round(natRatio * 100) / 100,
-              renRatio: Math.round(renRatio * 100) / 100,
-              distort: Math.round(distort * 1000) / 1000,
-            });
-          }
-        }
-      }
-    }
-
-    // Horizontal document bounds check (ignores fixed, sr-only, skip-links, and scrollable wrappers).
-    if (rect.width > 2 && tag !== 'html' && tag !== 'body' && cs.position !== 'fixed' && !isSrOnly(el)) {
-      const cls = (el.className && typeof el.className === 'string') ? el.className : '';
-      const isOffscreenSkipLink = tag === 'a' && /\bskip[-_]?link\b/i.test(cls) && rect.right < 0;
-      if (!isOffscreenSkipLink && (rect.right > vw + 2 || rect.left < -2)) {
-        if (!isScrollableXAncestor(el) && !closestAny(el, 'pre, .table-wrap, table')) {
-          hOverflows.push({
-            tag,
-            left: Math.round(rect.left),
-            right: Math.round(rect.right),
-            vw,
-            selector: cssSelector(el),
-            text: (el.innerText || '').trim().slice(0, 40),
-          });
-        }
-      }
-    }
-
-    // Unintended overflow:hidden text clipping (excludes intentional text-overflow: ellipsis and sr-only).
-    if (hasDirectText(el) && !isSrOnly(el) && (cs.overflowY === 'hidden' || cs.overflow === 'hidden')) {
-      if (cs.textOverflow !== 'ellipsis' && el.scrollHeight > el.clientHeight + 3 && el.clientHeight >= 10) {
-        clipped.push({
-          tag,
-          scrollH: Math.round(el.scrollHeight),
-          clientH: Math.round(el.clientHeight),
-          selector: cssSelector(el),
-          text: (el.innerText || '').trim().slice(0, 40),
-        });
-      }
-    }
-
-    // Clickable div/span missing semantic role or accessible name.
-    if ((tag === 'div' || tag === 'span') && (el.getAttribute('onclick') !== null || cs.cursor === 'pointer')) {
-      const hasRole = el.hasAttribute('role') || closestAny(el, 'a, button, label, [role="button"], [role="tab"], [role="link"]');
-      const hasName = (el.innerText || '').trim().length > 0 || el.hasAttribute('aria-label');
-      if (!hasRole || !hasName) {
-        unlabelledClickables.push({
-          tag,
-          selector: cssSelector(el),
-          text: (el.innerText || '').trim().slice(0, 40),
-        });
-      }
-    }
-
-    // Raw CSS color strings for Python/coloraide modern color-space compositing.
-    if (hasDirectText(el) && !isSrOnly(el) && contrastPairs.length < 150) {
-      const txt = (el.innerText || '').trim();
-      if (txt.length >= 2) {
-        contrastPairs.push({
-          fgRaw: cs.color,
-          bgLayers: collectBgLayers(el),
-          bgClip: (cs.webkitBackgroundClip || cs.backgroundClip || '').toLowerCase(),
-          fontSize: parseFloat(cs.fontSize) || 16,
-          fontWeight: parseInt(cs.fontWeight, 10) || 400,
-          tag,
-          selector: cssSelector(el),
-          text: txt.slice(0, 40),
-        });
-      }
-    }
-
-    // Objective Mobile Physics (vw <= 480, WCAG 2.2 AA SC 2.5.8 24x24px floor).
-    if (checkMobile) {
-      const isInteractive = (
-        (tag === 'a' && el.hasAttribute('href')) ||
-        tag === 'button' ||
-        (tag === 'input' && (el.getAttribute('type') || '').toLowerCase() !== 'hidden') ||
-        tag === 'select' ||
-        tag === 'textarea' ||
-        ['button', 'tab', 'link'].includes((el.getAttribute('role') || '').toLowerCase())
-      ) && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
-      if (isInteractive && !isSrOnly(el)) {
-        const isInlineProseLink = (
-          tag === 'a' &&
-          cs.display === 'inline' &&
-          !!closestAny(el, 'p, li, td, dd, blockquote') &&
-          parseFloat(cs.paddingTop) < 2 &&
-          parseFloat(cs.paddingBottom) < 2 &&
-          parseFloat(cs.borderTopWidth) < 1
-        );
-        if (!isInlineProseLink && rect.width >= 4 && rect.height >= 4) {
-          if ((rect.width < 24 || rect.height < 24) && tapSmall.length < 10) {
-            tapSmall.push({
-              tag,
-              w: Math.round(rect.width),
-              h: Math.round(rect.height),
-              selector: cssSelector(el),
-              text: (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 32),
-            });
-          }
-          if (tapBoxes.length < 80) {
-            tapBoxes.push({ el, r: rect, sel: cssSelector(el), text: (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 24) });
-          }
-        }
-      }
-    }
-
-    // Conditional RTL / BiDi Physics (auto-enabled only when RTL / Arabic / Hebrew is present).
-    if (hasRtl && !isSrOnly(el)) {
-      const dTxt = directText(el);
-      const isRtlEl = cs.direction === 'rtl';
-      const hasRtlDirect = RTL_SCRIPT_RE.test(dTxt);
-      if ((isRtlEl || hasRtlDirect) && dTxt.length > 0 && (cs.overflowY === 'hidden' || cs.overflow === 'hidden')) {
-        if (el.scrollHeight > el.clientHeight + 2 && el.clientHeight >= 8 && rtlClipped.length < 10) {
-          rtlClipped.push({
-            tag,
-            scrollH: Math.round(el.scrollHeight),
-            clientH: Math.round(el.clientHeight),
-            selector: cssSelector(el),
-            text: dTxt.slice(0, 40),
-          });
-        }
-      }
-      if ((isRtlEl || hasRtlDirect) && dTxt.length > 0 && LTR_MIXED_RE.test(dTxt)) {
-        const selfScrollX = cs.overflowX === 'auto' || cs.overflowX === 'scroll';
-        const clipOut = el.scrollWidth > el.clientWidth + 2 && !isScrollableXAncestor(el) && !selfScrollX;
-        const vpOut = tag !== 'html' && tag !== 'body' && cs.position !== 'fixed' && (rect.left < -2 || rect.right > vw + 2) && !isScrollableXAncestor(el);
-        if ((clipOut || vpOut) && rtlOverflows.length < 10) {
-          rtlOverflows.push({
-            tag,
-            scrollW: Math.round(el.scrollWidth),
-            clientW: Math.round(el.clientWidth),
-            left: Math.round(rect.left),
-            right: Math.round(rect.right),
-            selector: cssSelector(el),
-            text: dTxt.slice(0, 40),
-          });
-        }
-      }
-      const inExplicitRtl = el.getAttribute('dir') === 'rtl' || isRtlEl;
-      if (inExplicitRtl && hasRtlDirect && dTxt.length >= 20 && cs.textAlign === 'left' && rtlMisaligned.length < 10) {
-        rtlMisaligned.push({
-          kind: 'text_align_left',
-          selector: cssSelector(el),
-          text: dTxt.slice(0, 40),
-        });
-      }
-      if (inExplicitRtl && RIGHT_CHEVRON_RE.test(dTxt) && closestAny(el, 'nav, [role="navigation"], .breadcrumb, [aria-label*="breadcrumb" i]')) {
-        const tf = (cs.transform || '').toLowerCase();
-        const flipped = tf.includes('scalex(-1)') || tf.includes('matrix(-1');
-        if (!flipped && rtlMisaligned.length < 10) {
-          rtlMisaligned.push({
-            kind: 'unflipped_chevron',
-            selector: cssSelector(el),
-            text: dTxt.slice(0, 40),
-          });
-        }
-      }
-    }
-
-    // Objective Data-Table cell checks (rendered DOM leaks & numeric truncation).
-    if (checkTable && (tag === 'td' || tag === 'th') && !closestAny(el, 'code, pre, kbd, samp')) {
-      const cellDirect = directText(el);
-      if (cellDirect) {
-        const em = cellDirect.match(RAW_ENUM_RE);
-        if (em && !((em[0] === 'null' || em[0] === 'undefined') && cellDirect.split(/\s+/).length >= 6) && tableDebugLeaks.length < 12) {
-          tableDebugLeaks.push({ token: em[0], selector: cssSelector(el), text: cellDirect.slice(0, 60) });
-        }
-        const im = cellDirect.match(IEEE_FLOAT_RE);
-        if (im && tableIeeeLeaks.length < 12) {
-          tableIeeeLeaks.push({ token: im[0], selector: cssSelector(el), text: cellDirect.slice(0, 60) });
-        }
-        if (NUM_UNIT_RE.test(cellDirect) && el.scrollWidth > el.clientWidth + 2) {
-          if (cs.overflowX === 'hidden' || cs.overflow === 'hidden' || cs.textOverflow === 'ellipsis') {
-            if (tableNumTruncated.length < 10) {
-              tableNumTruncated.push({
-                selector: cssSelector(el),
-                scrollW: Math.round(el.scrollWidth),
-                clientW: Math.round(el.clientWidth),
-                text: cellDirect.slice(0, 40),
-              });
-            }
-          }
-        }
-      }
-    }
-  }
-
-  // Mobile hitbox overlap check
-  const tapOverlaps = [];
-  if (checkMobile) {
-    for (let i = 0; i < tapBoxes.length && tapOverlaps.length < 8; i++) {
-      for (let j = i + 1; j < tapBoxes.length && tapOverlaps.length < 8; j++) {
-        const A = tapBoxes[i];
-        const B = tapBoxes[j];
-        if (A.el.contains(B.el) || B.el.contains(A.el)) continue;
-        const ix = Math.max(0, Math.min(A.r.right, B.r.right) - Math.max(A.r.left, B.r.left));
-        const iy = Math.max(0, Math.min(A.r.bottom, B.r.bottom) - Math.max(A.r.top, B.r.top));
-        if (ix > 4 && iy > 4) {
-          tapOverlaps.push({
-            selector: `${A.sel} <> ${B.sel}`,
-            a: A.text,
-            b: B.text,
-            ix: Math.round(ix),
-            iy: Math.round(iy),
-          });
-        }
-      }
-    }
-  }
-
-  // Objective wide-table horizontal-scroll affordability check
-  if (checkTable) {
-    const tables = all.filter((el) => el.tagName && el.tagName.toLowerCase() === 'table' && isEffectivelyVisible(el) && !isHiddenAncestor(el));
-    for (const tbl of tables.slice(0, 12)) {
-      const tRect = tbl.getBoundingClientRect();
-      if (tRect.width <= 0 || tRect.height <= 0) continue;
-      if (tbl.scrollWidth > vw + 2) {
-        let cur = parentOf(tbl);
-        let hasValidScroller = false;
-        while (cur && cur.nodeType === 1) {
-          const pcs = getComputedStyle(cur);
-          if ((pcs.overflowX === 'auto' || pcs.overflowX === 'scroll') && cur.clientWidth <= vw + 2) {
-            hasValidScroller = true;
-            break;
-          }
-          cur = parentOf(cur);
-        }
-        if (!hasValidScroller) {
-          tableUnscrollable.push({ selector: cssSelector(tbl), scrollW: Math.round(tbl.scrollWidth), vw });
-        }
-      }
-    }
-  }
-
-  // In-flow text-bearing sibling overlap (traverses containers across light + open shadow DOM).
-  const overlaps = [];
-  const containers = all.filter((el) =>
-    ['main', 'section', 'article', 'div', 'header', 'footer', 'nav', 'ul', 'ol'].includes(el.tagName.toLowerCase())
-  );
-  for (const parent of containers) {
-    if (!isEffectivelyVisible(parent)) continue;
-    const flowKids = [];
-    for (const k of parent.children) {
-      if (!isEffectivelyVisible(k) || isSrOnly(k) || isHiddenAncestor(k)) continue;
-      const kcs = getComputedStyle(k);
-      if (['fixed', 'sticky', 'absolute'].includes(kcs.position)) continue;
-      const r = k.getBoundingClientRect();
-      if (r.width < 8 || r.height < 8) continue;
-      if ((k.innerText || '').trim().length === 0) continue;
-      flowKids.push({ tag: k.tagName.toLowerCase(), r, sel: cssSelector(k), text: (k.innerText || '').trim().slice(0, 28) });
-    }
-    for (let i = 0; i < flowKids.length && overlaps.length < 15; i++) {
-      for (let j = i + 1; j < flowKids.length && overlaps.length < 15; j++) {
-        const a = flowKids[i].r;
-        const b = flowKids[j].r;
-        const ix = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
-        const iy = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
-        if (ix > 2 && iy > 2) {
-          const inter = ix * iy;
-          const minArea = Math.min(a.width * a.height, b.width * b.height);
-          if (inter / Math.max(1, minArea) > 0.08) {
-            overlaps.push({
-              a: flowKids[i].text,
-              b: flowKids[j].text,
-              selector: `${flowKids[i].sel} <> ${flowKids[j].sel}`,
-              ix: Math.round(ix),
-              iy: Math.round(iy),
-            });
-          }
-        }
-      }
-    }
-  }
-
-  if (checkMobile && typeof requestAnimationFrame !== 'undefined') {
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  }
-  try {
-    if (window.__domguardClsObserver && typeof window.__domguardClsObserver.takeRecords === 'function') {
-      for (const entry of window.__domguardClsObserver.takeRecords()) {
-        if (!entry.hadRecentInput && typeof entry.value === 'number' && Number.isFinite(entry.value)) {
-          window.__domguardCls = (window.__domguardCls || 0) + entry.value;
-        }
-      }
-    }
-  } catch (_e) {}
-  const clsVal = (typeof window.__domguardCls === 'number' && Number.isFinite(window.__domguardCls))
-    ? window.__domguardCls
-    : 0;
-
-  return {
-    vw,
-    vh,
-    scrollW,
-    scrollH,
-    hOverflowDoc: scrollW > vw + 1,
-    cloaked: cloaked.slice(0, 15),
-    clipped: clipped.slice(0, 15),
-    hOverflows: hOverflows.slice(0, 15),
-    overlaps,
-    unlabelledClickables: unlabelledClickables.slice(0, 15),
-    brokenImages: brokenImages.slice(0, 15),
-    distortedImages,
-    contrastPairs,
-    mobile: checkMobile ? {
-      cls: Math.round(clsVal * 10000) / 10000,
-      tapSmall,
-      tapOverlaps,
-    } : null,
-    rtl: hasRtl ? {
-      clipped: rtlClipped,
-      overflows: rtlOverflows,
-      misaligned: rtlMisaligned,
-    } : null,
-    table: checkTable ? {
-      debugLeaks: tableDebugLeaks,
-      ieeeLeaks: tableIeeeLeaks,
-      numericTruncated: tableNumTruncated,
-      unscrollable: tableUnscrollable,
-    } : null,
-  };
-}
-"""
-
-_INTERACTIVE_COLLECT_JS = r"""
-(maxSteps) => {
-  const skipRe = /\b(delete|remove|logout|log out|sign out|reset|destroy|drop|wipe)\b/i;
-  const sel = '[role="tab"], details > summary, [aria-expanded], [data-tab], [aria-controls], button:not([type="submit"]):not([disabled])';
-  const els = Array.from(document.querySelectorAll(sel));
-  const out = [];
-  const seen = new Set();
-  for (let i = 0; i < els.length && out.length < maxSteps; i++) {
-    const el = els[i];
-    if (seen.has(el)) continue;
-    const cs = getComputedStyle(el);
-    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' || parseFloat(cs.opacity) < 0.05) continue;
-    const r = el.getBoundingClientRect();
-    if (r.width < 4 || r.height < 4) continue;
-    const label = (el.innerText || el.getAttribute('aria-label') || el.tagName).replace(/\s+/g, ' ').trim().slice(0, 32);
-    if (skipRe.test(label)) continue;
-    seen.add(el);
-    out.push({ domIndex: i, label: label || `ctrl_${i}` });
-  }
-  return { selector: sel, items: out };
-}
-"""
-
-_MODAL_OCCLUSION_JS = r"""
-(prevOpenSet) => {
-  const prev = new Set(prevOpenSet || []);
-  const modalEls = Array.from(document.querySelectorAll('dialog[open], [role="dialog"], .modal'));
-  const traps = [];
-  const visibleIds = [];
-
-  const shortSel = (el) => {
-    if (!el || el.nodeType !== 1) return '';
-    if (el.id) return `#${el.id}`;
-    const cls = (el.className && typeof el.className === 'string')
-      ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).join('.')
-      : '';
-    return el.tagName.toLowerCase() + (cls ? '.' + cls : '');
-  };
-
-  for (let idx = 0; idx < modalEls.length; idx++) {
-    const dlg = modalEls[idx];
-    const cs = getComputedStyle(dlg);
-    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' || parseFloat(cs.opacity) < 0.05) continue;
-    const r = dlg.getBoundingClientRect();
-    if (r.width < 100 || r.height < 60) continue;
-    const idKey = `${idx}:${shortSel(dlg)}`;
-    visibleIds.push(idKey);
-    const pts = [{ x: r.left + r.width / 2, y: r.top + r.height / 2, pt: 'center' }];
-    const closeBtn = dlg.querySelector('button, [role="button"], a[href]');
-    if (closeBtn) {
-      const br = closeBtn.getBoundingClientRect();
-      if (br.width > 2 && br.height > 2) {
-        pts.push({ x: br.left + br.width / 2, y: br.top + br.height / 2, pt: 'control' });
-      }
-    }
-    for (const p of pts) {
-      if (p.x < 0 || p.y < 0 || p.x >= window.innerWidth || p.y >= window.innerHeight) continue;
-      const hit = document.elementFromPoint(p.x, p.y);
-      if (hit && hit !== dlg && !dlg.contains(hit)) {
-        traps.push({
-          modal: shortSel(dlg),
-          occluder: shortSel(hit),
-          point: p.pt,
-          wasOpen: prev.has(idKey),
-        });
-        break;
-      }
-    }
-  }
-  return { visibleIds, traps };
-}
-"""
+_LDH_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.?$")
+_IPV4_PART_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$")
+_GRADIENT_FN_RE = re.compile(r"(?:repeating-)?(?:linear|radial|conic)-gradient\s*\(", re.IGNORECASE)
+_GRAD_SKIP_PREFIX_RE = re.compile(
+    r"^(?:to\s+(?:top|bottom|left|right)(?:\s+(?:top|bottom|left|right))?"
+    r"|circle|ellipse|closest-side|closest-corner|farthest-side|farthest-corner"
+    r"|at\s+.*|from\s+.*|in\s+.*"
+    r"|[-+]?\d*\.?\d+(?:deg|grad|rad|turn))$",
+    re.IGNORECASE,
+)
+_GRAD_STOP_POS_RE = re.compile(r"(?:\s+(?:[-+]?\d*\.?\d+(?:%|px|em|rem|vw|vh|deg|grad|rad|turn)|calc\([^)]*\)))+$", re.IGNORECASE)
+_INTERACTIVE_SKIP_RE = re.compile(r"\b(delete|remove|logout|log out|sign out|reset|destroy|drop|wipe)\b", re.IGNORECASE)
+_CROSS_ORIGIN_STRIP_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
 
 
 class _QuietHandler(SimpleHTTPRequestHandler):
@@ -1372,14 +70,18 @@ class _QuietHandler(SimpleHTTPRequestHandler):
             self.send_error(403, "Forbidden")
             return None
         if resolved.is_dir():
+            # Mirror stdlib index precedence: validate the FIRST existing/symlinked index and fail closed on escape.
             for idx_name in ("index.html", "index.htm"):
                 cand = raw_target / idx_name
-                try:
-                    cand_res = cand.resolve()
-                except (OSError, ValueError):
-                    self.send_error(403, "Forbidden")
-                    return None
-                if cand_res.is_relative_to(root) and cand_res.is_file():
+                if cand.is_symlink() or cand.exists():
+                    try:
+                        cand_res = cand.resolve()
+                    except (OSError, ValueError):
+                        self.send_error(403, "Forbidden")
+                        return None
+                    if not cand_res.is_relative_to(root) or not cand_res.is_file():
+                        self.send_error(403, "Forbidden")
+                        return None
                     return super().send_head()
             self.send_error(403, "Directory listing disabled")
             return None
@@ -1421,6 +123,71 @@ def _resolve_contained_site_entry(site_root: Path, entry: str) -> Path | None:
     return ep
 
 
+def _display_target_label(resolved_path: Path, raw_target: str | Path) -> str:
+    """Preserve CWD-relative POSIX path for GitHub annotations without altering screenshot stems."""
+    try:
+        cwd = Path.cwd().resolve()
+        if resolved_path.is_relative_to(cwd):
+            return resolved_path.relative_to(cwd).as_posix()
+    except (OSError, ValueError):
+        pass
+    return Path(raw_target).as_posix()
+
+
+def _has_unsafe_url_syntax(url: str) -> bool:
+    """Reject backslashes before ?/#, ASCII control chars, or whitespace to prevent WHATWG parser drift."""
+    if not url:
+        return True
+    for ch in url:
+        o = ord(ch)
+        if o < 0x20 or o == 0x7F or ch.isspace():
+            return True
+    head = re.split(r"[?#]", url, maxsplit=1)[0]
+    return "\\" in head
+
+
+def _parse_ipv4_shorthand(host: str) -> ipaddress.IPv4Address | None:
+    """Parse non-canonical WHATWG IPv4 forms (decimal/octal/hex single int or 2-4 dotted parts)."""
+    stripped = host.rstrip(".")
+    if not stripped:
+        return None
+    parts = stripped.split(".")
+    if len(parts) > 4:
+        return None
+    if not all(_IPV4_PART_RE.match(p) for p in parts):
+        return None
+    nums: list[int] = []
+    for p in parts:
+        try:
+            if p.lower().startswith("0x"):
+                nums.append(int(p, 16))
+            elif len(p) > 1 and p.startswith("0"):
+                nums.append(int(p, 8))
+            else:
+                nums.append(int(p, 10))
+        except ValueError:
+            return None
+    if any(n < 0 for n in nums):
+        return None
+    if any(n > 255 for n in nums[:-1]):
+        return None
+    rem_bits = 8 * (5 - len(nums))
+    if nums[-1] >= (1 << rem_bits):
+        return None
+    ipv4_int = 0
+    for n in nums[:-1]:
+        ipv4_int = (ipv4_int << 8) | n
+    ipv4_int = (ipv4_int << rem_bits) | nums[-1]
+    return ipaddress.IPv4Address(ipv4_int)
+
+
+def _parse_ip_strict(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        return _parse_ipv4_shorthand(host)
+
+
 def _effective_port(scheme: str, port: int | None) -> int | None:
     if port is not None:
         return port
@@ -1432,6 +199,8 @@ def _effective_port(scheme: str, port: int | None) -> int | None:
 
 
 def _is_same_origin(url: str, allowed_origin: str) -> bool:
+    if _has_unsafe_url_syntax(url):
+        return False
     try:
         u = urlsplit(url)
         a = urlsplit(allowed_origin)
@@ -1452,11 +221,7 @@ def _is_same_origin(url: str, allowed_origin: str) -> bool:
     return _effective_port(us, u_port) == _effective_port(as_, a_port)
 
 
-def _is_non_public_ip(raw_ip: str) -> bool:
-    try:
-        addr = ipaddress.ip_address(raw_ip)
-    except ValueError:
-        return False
+def _is_non_public_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
     return (
@@ -1470,37 +235,48 @@ def _is_non_public_ip(raw_ip: str) -> bool:
     )
 
 
-def _is_private_or_local_url(url: str) -> bool:
-    """Return True when URL targets localhost, *.local, or resolves to a non-public IP."""
+def _classify_private_or_local(url: str, *, fail_closed_dns: bool = False) -> str | None:
+    """Return 'private', 'dns_error', or None for an HTTP(S) URL."""
+    if _has_unsafe_url_syntax(url):
+        return "private"
     try:
         u = urlsplit(url)
+        _ = u.port
     except ValueError:
-        return True
+        return "private"
+    if u.username is not None or u.password is not None:
+        return "private"
     host = (u.hostname or "").strip().lower().rstrip(".")
     if not host:
-        return True
+        return "private"
     if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
-        return True
-    if _is_non_public_ip(host):
-        return True
-    try:
-        ipaddress.ip_address(host)
-        return False
-    except ValueError:
-        pass
+        return "private"
+    parsed_ip = _parse_ip_strict(host)
+    if parsed_ip is not None:
+        return "private" if _is_non_public_ip(parsed_ip) else None
+    # Reject colon-bearing non-IP hosts and percent-encoded non-IP hosts before DNS resolution.
+    if ":" in host or "%" in host or not _LDH_HOST_RE.match(host):
+        return "private"
     try:
         infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
     except OSError:
-        return False
+        return "dns_error" if fail_closed_dns else None
     for info in infos:
         sockaddr = info[4]
-        if sockaddr and _is_non_public_ip(str(sockaddr[0])):
-            return True
-    return False
+        if sockaddr:
+            addr = _parse_ip_strict(str(sockaddr[0]))
+            if addr is not None and _is_non_public_ip(addr):
+                return "private"
+    return None
+
+
+def _is_private_or_local_url(url: str, *, fail_closed_dns: bool = False) -> bool:
+    """Return True when URL has unsafe syntax, targets localhost/*.local, or resolves to a non-public IP."""
+    return _classify_private_or_local(url, fail_closed_dns=fail_closed_dns) is not None
 
 
 def _is_allowed_file_url(url: str, allowed_file_root: Path | None) -> bool:
-    if allowed_file_root is None:
+    if allowed_file_root is None or not url or "\x00" in url or "\\" in url:
         return False
     try:
         u = urlsplit(url)
@@ -1510,8 +286,13 @@ def _is_allowed_file_url(url: str, allowed_file_root: Path | None) -> bool:
         return False
     if u.netloc and u.netloc.lower() != "localhost":
         return False
+    # Block UNC-style file://localhost//server/share and file:////server/share before Win32 Path.resolve().
+    if u.path.startswith(("//", "/\\")):
+        return False
     try:
         local_str = url2pathname(u.path)
+        if local_str.startswith(("\\\\", "//")):
+            return False
         target_path = Path(local_str).resolve()
         root_res = allowed_file_root.resolve()
         return target_path.is_relative_to(root_res)
@@ -1526,6 +307,8 @@ def _is_valid_http_redirect(
     allowed_origin: str | None,
     block_private_dest: bool,
 ) -> bool:
+    if _has_unsafe_url_syntax(next_url):
+        return False
     try:
         u = urlsplit(next_url)
         _ = u.port
@@ -1538,9 +321,26 @@ def _is_valid_http_redirect(
     if not allow_external:
         if allowed_origin is None or not _is_same_origin(next_url, allowed_origin):
             return False
-    if block_private_dest and _is_private_or_local_url(next_url):
+    if block_private_dest and _is_private_or_local_url(next_url, fail_closed_dns=True):
         return False
     return True
+
+
+def _norm_url_for_match(url: str) -> str:
+    try:
+        u = urlsplit(url)
+        scheme = u.scheme.lower()
+        host = (u.hostname or "").lower()
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = _effective_port(scheme, u.port)
+        default_port = 80 if scheme == "http" else 443 if scheme == "https" else None
+        netloc = f"{host}:{port}" if port is not None and port != default_port else host
+        path = u.path or "/"
+        query = f"?{u.query}" if u.query else ""
+        return f"{scheme}://{netloc}{path}{query}"
+    except ValueError:
+        return url
 
 
 def _parse_srgb_rgba(raw: str) -> tuple[float, float, float, float] | None:
@@ -1565,21 +365,242 @@ def _parse_srgb_rgba(raw: str) -> tuple[float, float, float, float] | None:
         return None
 
 
-def _composite_bg_srgb(bg_layers: list[str]) -> tuple[float, float, float]:
-    parsed: list[tuple[float, float, float, float]] = []
-    for raw in bg_layers:
-        rgba = _parse_srgb_rgba(raw)
-        if rgba is None:
+def _split_css_top_level(expr: str, sep: str = ",") -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(expr):
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif ch == sep and depth == 0:
+            parts.append(expr[start:idx].strip())
+            start = idx + 1
+    tail = expr[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _extract_gradient_layers(bg_image: str) -> list[list[tuple[float, float, float, float]]] | None:
+    """Parse per-gradient stop lists bottom-to-top; preserve transparent as (0,0,0,0); None on url()/unparseable."""
+    raw = (bg_image or "").strip()
+    if not raw or raw.lower() == "none":
+        return []
+    if re.search(r"\burl\s*\(", raw, re.IGNORECASE):
+        return None
+    layers: list[list[tuple[float, float, float, float]]] = []
+    for m in _GRADIENT_FN_RE.finditer(raw):
+        open_idx = m.end() - 1
+        depth = 1
+        j = open_idx + 1
+        while j < len(raw) and depth > 0:
+            if raw[j] == "(":
+                depth += 1
+            elif raw[j] == ")":
+                depth -= 1
+            j += 1
+        inner = raw[open_idx + 1 : j - 1] if depth == 0 else ""
+        stops: list[tuple[float, float, float, float]] = []
+        for arg in _split_css_top_level(inner, ","):
+            if not arg or _GRAD_SKIP_PREFIX_RE.match(arg):
+                continue
+            cand = _GRAD_STOP_POS_RE.sub("", arg).strip()
+            if cand.lower() == "transparent":
+                stops.append((0.0, 0.0, 0.0, 0.0))
+                continue
+            parsed = _parse_srgb_rgba(cand)
+            if parsed is not None:
+                stops.append(parsed)
+            else:
+                try:
+                    c = Color(cand)
+                    if float(c.alpha()) <= 0.0:
+                        stops.append((0.0, 0.0, 0.0, 0.0))
+                except Exception:
+                    pass
+        if not stops:
+            return None
+        layers.append(stops)
+    if not layers:
+        return None
+    # CSS Backgrounds & Borders paints the first listed gradient on top -> reverse to bottom-to-top.
+    layers.reverse()
+    return layers
+
+
+def _extract_gradient_stops(bg_image: str) -> list[tuple[float, float, float, float]] | None:
+    """Flattened gradient stops helper (bottom-to-top) preserving transparent stops."""
+    layers = _extract_gradient_layers(bg_image)
+    if layers is None:
+        return None
+    if not layers:
+        return []
+    return [st for layer in layers for st in layer]
+
+
+def _pick_spread_stops(bgs: list[tuple[float, float, float]], cap: int = 8) -> list[tuple[float, float, float]]:
+    if len(bgs) <= cap:
+        return bgs
+    scored = sorted(bgs, key=lambda c: 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2])
+    # Always retain darkest and lightest stops alongside evenly spaced intermediates.
+    out = [scored[0], scored[-1]]
+    step = (len(scored) - 1) / float(cap - 1)
+    for i in range(1, cap - 1):
+        out.append(scored[int(round(i * step))])
+    return out
+
+
+def _blend_rgb(
+    top: tuple[float, float, float],
+    bottom: tuple[float, float, float],
+    alpha: float,
+) -> tuple[float, float, float]:
+    a = max(0.0, min(1.0, alpha))
+    return (
+        top[0] * a + bottom[0] * (1.0 - a),
+        top[1] * a + bottom[1] * (1.0 - a),
+        top[2] * a + bottom[2] * (1.0 - a),
+    )
+
+
+def _normalize_bg_layers(bg_layers: list[Any]) -> list[dict[str, Any]]:
+    norm: list[dict[str, Any]] = []
+    for item in bg_layers:
+        if isinstance(item, dict):
+            norm.append(
+                {
+                    "color": str(item.get("color") or ""),
+                    "bgImage": str(item.get("bgImage") or "none"),
+                    "opacity": float(item.get("opacity", 1.0)),
+                }
+            )
+        elif isinstance(item, str):
+            norm.append({"color": item, "bgImage": "none", "opacity": 1.0})
+    return norm
+
+
+def _composite_bg_srgb(bg_layers: list[Any]) -> tuple[float, float, float]:
+    """Legacy helper returning a single representative sRGB background."""
+    layers = _normalize_bg_layers(bg_layers)
+    out = (1.0, 1.0, 1.0)
+    for layer in reversed(layers):
+        behind = out
+        cur = behind
+        rgba = _parse_srgb_rgba(layer["color"])
+        if rgba is not None:
+            cur = _blend_rgb(rgba[:3], cur, rgba[3])
+        g_layers = _extract_gradient_layers(layer["bgImage"])
+        if g_layers:
+            for g in g_layers:
+                cur = _blend_rgb(g[0][:3], cur, g[0][3])
+        op = layer["opacity"]
+        out = _blend_rgb(cur, behind, op) if op < 0.999 else cur
+    return out
+
+
+def _eval_contrast_candidates(
+    fg_rgba: tuple[float, float, float, float],
+    bg_layers: list[Any],
+) -> list[tuple[tuple[float, float, float], tuple[float, float, float]]] | None:
+    """Compute CSS-Compositing-faithful (fg_rgb, bg_rgb) pairs across multi-layer gradients and group opacity."""
+    layers = _normalize_bg_layers(bg_layers)
+    # Track (un-faded group_bg, behind_bg, opacity) per layer so fg alpha blends onto un-faded group surface first.
+    states: list[tuple[tuple[float, float, float], list[tuple[float, float, float, tuple[float, float, float]]]]] = [
+        ((1.0, 1.0, 1.0), [])
+    ]
+    for layer in reversed(layers):
+        op = max(0.0, min(1.0, layer["opacity"]))
+        rgba = _parse_srgb_rgba(layer["color"])
+        g_layers = _extract_gradient_layers(layer["bgImage"])
+        if g_layers is None:
+            return None
+        next_states: list[tuple[tuple[float, float, float], list[tuple[float, float, float, tuple[float, float, float]]]]] = []
+        for behind_rgb, hist in states:
+            cur_list = [behind_rgb]
+            if rgba is not None:
+                cur_list = [_blend_rgb(rgba[:3], b, rgba[3]) for b in cur_list]
+            if g_layers:
+                for g_stops in g_layers:
+                    expanded: list[tuple[float, float, float]] = []
+                    for b in cur_list:
+                        for st in g_stops:
+                            expanded.append(_blend_rgb(st[:3], b, st[3]))
+                    if len(expanded) > 8:
+                        keep = _pick_spread_stops(expanded, 8)
+                        cur_list = keep
+                    else:
+                        cur_list = expanded
+            for group_bg in cur_list:
+                if op < 0.999:
+                    next_states.append((group_bg, hist + [(op, behind_rgb)]))
+                else:
+                    next_states.append((group_bg, hist))
+        if len(next_states) > 8:
+            scored = sorted(next_states, key=lambda st: 0.2126 * st[0][0] + 0.7152 * st[0][1] + 0.0722 * st[0][2])
+            picked = [scored[0], scored[-1]]
+            step = (len(scored) - 1) / 7.0
+            for i in range(1, 7):
+                picked.append(scored[int(round(i * step))])
+            states = picked
+        else:
+            states = next_states
+
+    # Blend fg onto each un-faded group surface, then apply ancestor/self opacity layers top-down to both fg and bg.
+    pairs: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
+    for group_bg, hist in states:
+        fg_rgb = _blend_rgb(fg_rgba[:3], group_bg, fg_rgba[3])
+        bg_rgb = group_bg
+        for op, behind_rgb in reversed(hist):
+            fg_rgb = _blend_rgb(fg_rgb, behind_rgb, op)
+            bg_rgb = _blend_rgb(bg_rgb, behind_rgb, op)
+        pairs.append((fg_rgb, bg_rgb))
+    return pairs
+
+
+def _check_low_alpha_candidates(candidates: list[dict[str, Any]], target: str, vp_lbl: str) -> list[Finding]:
+    """Sole emitter of low-alpha foreground ANTI_CLOAKING_HIDDEN_TEXT (uncapped across DOM size)."""
+    findings: list[Finding] = []
+    seen_keys: set[str] = set()
+    for p in candidates:
+        bg_clip = str(p.get("bgClip") or "").lower()
+        has_bg_img = bool(p.get("hasBgImage"))
+        if "text" in bg_clip and has_bg_img:
             continue
-        parsed.append(rgba)
-        if rgba[3] >= 0.999:
-            break
-    out_r, out_g, out_b = 1.0, 1.0, 1.0
-    for r, g, b, a in reversed(parsed):
-        out_r = r * a + out_r * (1.0 - a)
-        out_g = g * a + out_g * (1.0 - a)
-        out_b = b * a + out_b * (1.0 - a)
-    return (out_r, out_g, out_b)
+        raw = str(p.get("fgRaw") or "").strip()
+        if not raw:
+            continue
+        if raw.lower() == "transparent":
+            alpha_val = 0.0
+        else:
+            try:
+                alpha_val = float(Color(raw).alpha())
+            except Exception:
+                continue
+            if not math.isfinite(alpha_val):
+                continue
+        el_op = float(p.get("elOpacity", 1.0))
+        eff_alpha = max(0.0, min(1.0, alpha_val * el_op))
+        if eff_alpha <= 0.1:
+            sel = str(p.get("selector") or p.get("tag") or "")
+            if sel in seen_keys:
+                continue
+            seen_keys.add(sel)
+            findings.append(
+                Finding(
+                    rule="ANTI_CLOAKING_HIDDEN_TEXT",
+                    severity="error",
+                    target=target,
+                    viewport=vp_lbl,
+                    selector=sel,
+                    snippet=str(p.get("text") or ""),
+                    value=round(eff_alpha, 3),
+                    threshold=0.1,
+                    message=f"Near-transparent text color in <{p['tag']}> (alpha={round(eff_alpha, 3)}).",
+                )
+            )
+    return findings
 
 
 def _check_contrast_pairs(pairs: list[dict[str, Any]], target: str, vp_lbl: str) -> list[Finding]:
@@ -1590,50 +611,43 @@ def _check_contrast_pairs(pairs: list[dict[str, Any]], target: str, vp_lbl: str)
         sel = str(p.get("selector") or p.get("tag") or "")
         txt = str(p.get("text") or "")
         bg_clip = str(p.get("bgClip") or "").lower()
+        has_bg_img = bool(p.get("hasBgImage"))
+        if "text" in bg_clip and has_bg_img:
+            continue
         fg_rgba = _parse_srgb_rgba(str(p.get("fgRaw") or ""))
-        if fg_rgba is None or fg_rgba[3] <= 0.1:
-            if "text" not in bg_clip:
-                alpha_val = 0.0 if fg_rgba is None else round(fg_rgba[3], 3)
-                key = ("alpha", sel)
-                if key not in seen_keys:
-                    seen_keys.add(key)
-                    findings.append(
-                        Finding(
-                            rule="ANTI_CLOAKING_HIDDEN_TEXT",
-                            severity="error",
-                            target=target,
-                            viewport=vp_lbl,
-                            selector=sel,
-                            snippet=txt,
-                            value=alpha_val,
-                            threshold=0.1,
-                            message=f"Near-transparent text color in <{p['tag']}> (alpha={alpha_val}).",
-                        )
-                    )
+        el_op = float(p.get("elOpacity", 1.0))
+        # Low-alpha ANTI_CLOAKING_HIDDEN_TEXT is emitted solely by _check_low_alpha_candidates.
+        if fg_rgba is None or (fg_rgba[3] * el_op) <= 0.1:
             continue
         if wcag_count >= 12:
             continue
-        bg_rgb = _composite_bg_srgb(list(p.get("bgLayers") or []))
-        fg_a = fg_rgba[3]
-        fg_eff = [
-            max(0.0, min(1.0, fg_rgba[0] * fg_a + bg_rgb[0] * (1.0 - fg_a))),
-            max(0.0, min(1.0, fg_rgba[1] * fg_a + bg_rgb[1] * (1.0 - fg_a))),
-            max(0.0, min(1.0, fg_rgba[2] * fg_a + bg_rgb[2] * (1.0 - fg_a))),
-        ]
-        fg_c = Color("srgb", fg_eff)
-        bg_c = Color("srgb", list(bg_rgb))
-        ratio = float(fg_c.contrast(bg_c, method="wcag21"))
+        cand_pairs = _eval_contrast_candidates(fg_rgba, list(p.get("bgLayers") or []))
+        if cand_pairs is None:
+            continue
+        worst_ratio = float("inf")
+        worst_fg = None
+        worst_bg = None
+        for fg_eff, bg_rgb in cand_pairs:
+            fg_c = Color("srgb", list(fg_eff))
+            bg_c = Color("srgb", list(bg_rgb))
+            ratio = float(fg_c.contrast(bg_c, method="wcag21"))
+            if ratio < worst_ratio:
+                worst_ratio = ratio
+                worst_fg = fg_c
+                worst_bg = bg_c
+        if worst_fg is None or worst_bg is None:
+            continue
         fs = float(p.get("fontSize", 16.0))
         fw = int(p.get("fontWeight", 400))
         is_large = fs >= 24.0 or (fs >= 18.66 and fw >= 700)
         req = 3.0 if is_large else 4.5
-        if ratio < req:
+        if worst_ratio < req:
             key = (sel, txt[:20])
             if key in seen_keys:
                 continue
             seen_keys.add(key)
             wcag_count += 1
-            dl = abs(float(fg_c.convert("oklch")["lightness"]) - float(bg_c.convert("oklch")["lightness"]))
+            dl = abs(float(worst_fg.convert("oklch")["lightness"]) - float(worst_bg.convert("oklch")["lightness"]))
             findings.append(
                 Finding(
                     rule="WCAG_CONTRAST_FAIL",
@@ -1641,9 +655,9 @@ def _check_contrast_pairs(pairs: list[dict[str, Any]], target: str, vp_lbl: str)
                     target=target,
                     viewport=vp_lbl,
                     selector=sel,
-                    value=round(ratio, 2),
+                    value=round(worst_ratio, 2),
                     threshold=req,
-                    message=f"Contrast {ratio:.2f}:1 < {req:.1f}:1 (OKLCH dL={dl:.2f}) on <{p['tag']}>.",
+                    message=f"Contrast {worst_ratio:.2f}:1 < {req:.1f}:1 (OKLCH dL={dl:.2f}) on <{p['tag']}>.",
                     snippet=txt,
                 )
             )
@@ -1661,7 +675,7 @@ def _emit_dom_core_findings(
     include_non_core: bool = True,
 ) -> list[Finding]:
     findings: list[Finding] = []
-    if dom.get("hOverflowDoc"):
+    if dom.get("hOverflowDoc") or (dom.get("rtlNegBleed") and not (dom.get("rtl") or {}).get("overflows")):
         findings.append(
             Finding(
                 rule="HORIZONTAL_VIEWPORT_OVERFLOW",
@@ -1945,19 +959,51 @@ def _emit_dom_core_findings(
     return findings
 
 
+def _emit_rendered_debug_leaks(
+    leaks: list[dict[str, Any]],
+    existing: list[Finding],
+    *,
+    target_label: str,
+    vp_lbl: str,
+) -> list[Finding]:
+    """Emit non-table rendered debug token leaks deduplicated by (token, snippet[:40])."""
+    seen_tok_snip: set[tuple[str, str]] = set()
+    existing_tbl_leaks = [f for f in existing if f.rule == "RAW_DEBUG_TOKEN_LEAK"]
+    out: list[Finding] = []
+    for leak in leaks:
+        snip = str(leak.get("text") or "")
+        tok = str(leak.get("token") or "")
+        key = (tok, snip[:40])
+        if key in seen_tok_snip:
+            continue
+        if any(repr(tok) in f.message and (f.snippet or "")[:40] == snip[:40] for f in existing_tbl_leaks):
+            continue
+        seen_tok_snip.add(key)
+        out.append(
+            Finding(
+                rule="RAW_DEBUG_TOKEN_LEAK",
+                severity="error",
+                target=target_label,
+                viewport=vp_lbl,
+                selector=str(leak.get("selector") or ""),
+                snippet=snip,
+                message=f"Raw runtime/debug token leaked in visible UI outside <code>: {tok!r}.",
+            )
+        )
+    return out
+
+
 def _dedup_static_debug_leaks(static_findings: list[Finding], dom_findings: list[Finding]) -> list[Finding]:
-    """Keep static RAW_DEBUG_TOKEN_LEAK only when rendered DOM table check did not emit the same leak."""
-    dom_snips = {
-        (f.snippet or "")[:40]
-        for f in dom_findings
-        if f.rule == "RAW_DEBUG_TOKEN_LEAK"
-    }
-    if not dom_snips:
+    """Keep static RAW_DEBUG_TOKEN_LEAK only when rendered DOM did not emit the same (token, snippet)."""
+    dom_leaks = [f for f in dom_findings if f.rule == "RAW_DEBUG_TOKEN_LEAK"]
+    if not dom_leaks:
         return static_findings
     out: list[Finding] = []
     for f in static_findings:
-        if f.rule == "RAW_DEBUG_TOKEN_LEAK" and (f.snippet or "")[:40] in dom_snips:
-            continue
+        if f.rule == "RAW_DEBUG_TOKEN_LEAK":
+            snip40 = (f.snippet or "")[:40]
+            if any((df.snippet or "")[:40] == snip40 and df.message.rsplit(":", 1)[-1] == f.message.rsplit(":", 1)[-1] for df in dom_leaks):
+                continue
         out.append(f)
     return out
 
@@ -1991,6 +1037,7 @@ def _run_interactive_probe(
     }
 
     seen_req: set[tuple[int, str]] = set()
+    seen_modal_traps: set[tuple[str, str]] = set()
     for st_code, r_url in failed_responses:
         key = (st_code, r_url)
         if key in seen_req:
@@ -2008,35 +1055,70 @@ def _run_interactive_probe(
             )
         )
 
-    plan = page.evaluate(_INTERACTIVE_COLLECT_JS, max(1, min(30, int(max_steps))))
-    ctrl_sel = str(plan.get("selector") or "")
-    items = list(plan.get("items") or [])
-    prev_modals = page.evaluate(_MODAL_OCCLUSION_JS, []).get("visibleIds") or []
+    try:
+        plan = page.evaluate(_INTERACTIVE_COLLECT_JS, max(1, min(30, int(max_steps))))
+        items = list((plan or {}).get("items") or [])
+        prev_modals = (page.evaluate(_MODAL_OCCLUSION_JS, []) or {}).get("visibleIds") or []
+    except Exception:
+        return findings, {"steps_run": 0, "modals_checked": 0, "failed_requests": len(seen_req), "post_click_findings": 0}
 
     steps_run = 0
     modals_checked = 0
     post_click_count = 0
     for step_idx, item in enumerate(items, 1):
-        dom_idx = int(item["domIndex"])
-        label = str(item.get("label") or f"ctrl_{dom_idx}")
+        step_id = int(item["stepId"])
+        label = str(item.get("label") or f"ctrl_{step_id}")
         step_loc = f"{vp_lbl}@step:{step_idx}:{label}"
         prev_fail_len = len(failed_responses)
 
         try:
-            locator = page.locator(ctrl_sel).nth(dom_idx)
-            if not locator.is_visible(timeout=500):
+            locator = page.locator(f'[data-domguard-step="{step_id}"]')
+            if locator.count() == 0 or not locator.first.is_visible(timeout=500):
                 continue
-            locator.click(timeout=2000)
+            live_parts = [
+                (locator.first.inner_text(timeout=500) or "").strip(),
+                (locator.first.get_attribute("aria-label", timeout=500) or "").strip(),
+                (locator.first.get_attribute("title", timeout=500) or "").strip(),
+            ]
+            live_name = " ".join(p for p in live_parts if p)
+            if live_name and _INTERACTIVE_SKIP_RE.search(live_name):
+                continue
+            locator.first.click(timeout=2000)
             page.wait_for_timeout(120)
         except Exception:
             continue
 
         steps_run += 1
 
-        mod_res = page.evaluate(_MODAL_OCCLUSION_JS, prev_modals)
+        try:
+            mod_res = page.evaluate(_MODAL_OCCLUSION_JS, prev_modals) or {}
+        except Exception:
+            # Control likely navigated or destroyed the execution context; record requests and stop safely.
+            for st_code, r_url in failed_responses[prev_fail_len:]:
+                key = (st_code, r_url)
+                if key not in seen_req:
+                    seen_req.add(key)
+                    findings.append(
+                        Finding(
+                            rule="INTERACTIVE_BROKEN_REQUEST",
+                            severity="error",
+                            target=target_label,
+                            viewport=step_loc,
+                            snippet=r_url[:120],
+                            value=float(st_code),
+                            message=f"HTTP {st_code} response after interaction '{label}': {r_url[:140]}",
+                        )
+                    )
+                    post_click_count += 1
+            break
+
         vis_ids = list(mod_res.get("visibleIds") or [])
         modals_checked += len(vis_ids)
         for tr in mod_res.get("traps") or []:
+            trap_key = (str(tr.get("modal") or ""), str(tr.get("occluder") or ""))
+            if trap_key in seen_modal_traps:
+                continue
+            seen_modal_traps.add(trap_key)
             findings.append(
                 Finding(
                     rule="INTERACTIVE_MODAL_OCCLUSION_TRAP",
@@ -2079,6 +1161,7 @@ def _run_interactive_probe(
                     "checkMobile": vw <= 480,
                     "checkRtl": True,
                     "checkTable": True,
+                    "collectRenderedText": False,
                 },
             )
         except Exception:
@@ -2117,6 +1200,7 @@ def _audit_url_with_playwright(
     url: str,
     *,
     target_label: str,
+    shot_label: str | None = None,
     viewports: list[Viewport],
     offline: bool,
     allow_external: bool,
@@ -2127,10 +1211,12 @@ def _audit_url_with_playwright(
     allowed_origin: str | None,
     capture_html: bool = False,
     demoted_tokens: list[str] | None = None,
+    baseline_raw: str | None = None,
+    baseline_suffix: str = ".html",
     interactive: bool = False,
     interactive_max_steps: int = 8,
     is_ephemeral_local: bool = False,
-) -> tuple[list[Finding], dict[str, str], dict[str, Any], str]:
+) -> tuple[list[Finding], dict[str, str], dict[str, Any], str, str, str]:
     findings: list[Finding] = []
     screenshots: dict[str, str] = {}
     vp_metrics: dict[str, Any] = {}
@@ -2138,20 +1224,26 @@ def _audit_url_with_playwright(
     aborted_external: set[str] = set()
     blocked_redirects: list[tuple[str, str]] = []
     blocked_redirect_sources: set[str] = set()
-    api_404_urls: set[str] = set()
-    console_errors: list[tuple[str, str]] = []
-    page_errors: list[str] = []
     rendered_html = ""
+    rendered_visible_text = ""
+    rendered_collapsed_text = ""
     dem_list = list(demoted_tokens or ())
-    target_is_public = _is_http_url(url) and not _is_private_or_local_url(url)
+    effective_shot_label = shot_label if shot_label is not None else target_label
+    target_is_public = _is_http_url(url) and not _is_private_or_local_url(url, fail_closed_dns=False)
     block_private_hops = target_is_public or is_ephemeral_local
 
     if save_shots_dir is not None:
         save_shots_dir.mkdir(parents=True, exist_ok=True)
 
-    for vw, vh in viewports:
+    for vp_idx, (vw, vh) in enumerate(viewports):
         vp_lbl = f"{vw}x{vh}"
         failed_responses: list[tuple[int, str]] = []
+        api_404_urls: set[str] = set()
+        console_errors: list[tuple[str, str]] = []
+        page_errors: list[str] = []
+        top_nav_blocked = False
+        prefetched_top: list[Any] | None = None
+
         ctx = browser.new_context(
             viewport={"width": vw, "height": vh},
             device_scale_factor=1,
@@ -2168,9 +1260,107 @@ def _audit_url_with_playwright(
             except Exception:
                 pass
 
+        def _on_popup(popup: Any) -> None:
+            if popup is page:
+                return
+            def _log_popup_req(req: Any) -> None:
+                p_url = str(req.url or "")
+                if not p_url or p_url == "about:blank":
+                    return
+                if offline:
+                    offline_leaks.add(p_url[:140])
+                elif block_private_hops and _classify_private_or_local(p_url, fail_closed_dns=True) == "private":
+                    blocked_redirects.append((url, p_url))
+            try:
+                popup.on("request", _log_popup_req)
+            except Exception:
+                pass
+            try:
+                p_url = popup.url or ""
+                if p_url and p_url != "about:blank":
+                    if offline:
+                        offline_leaks.add(p_url[:140])
+                    elif block_private_hops and _classify_private_or_local(p_url, fail_closed_dns=True) == "private":
+                        blocked_redirects.append((url, p_url))
+            except Exception:
+                pass
+            try:
+                popup.close()
+            except Exception:
+                pass
+
+        def _handle_ws_route(ws: Any) -> None:
+            ws_url = str(ws.url or "")
+            if deny_all_non_file or offline:
+                aborted_external.add(ws_url)
+                if offline:
+                    offline_leaks.add(ws_url[:140])
+                try:
+                    ws.close(code=1008, reason="Blocked")
+                except Exception:
+                    pass
+                return
+            if _has_unsafe_url_syntax(ws_url):
+                blocked_redirects.append((url, ws_url))
+                try:
+                    ws.close(code=1008, reason="Blocked")
+                except Exception:
+                    pass
+                return
+            try:
+                u = urlsplit(ws_url)
+                scheme_map = {"ws": "http", "wss": "https"}
+                if u.scheme.lower() not in scheme_map or not u.netloc:
+                    blocked_redirects.append((url, ws_url))
+                    ws.close(code=1008, reason="Blocked")
+                    return
+                http_equiv = f"{scheme_map[u.scheme.lower()]}://{u.netloc}{u.path or '/'}"
+            except Exception:
+                try:
+                    ws.close(code=1008, reason="Blocked")
+                except Exception:
+                    pass
+                return
+            if not allow_external and not (allowed_origin is not None and _is_same_origin(http_equiv, allowed_origin)):
+                aborted_external.add(ws_url)
+                try:
+                    ws.close(code=1008, reason="Blocked")
+                except Exception:
+                    pass
+                return
+            if block_private_hops and _is_private_or_local_url(http_equiv, fail_closed_dns=True):
+                blocked_redirects.append((url, ws_url))
+                try:
+                    ws.close(code=1008, reason="Blocked")
+                except Exception:
+                    pass
+                return
+            ws.connect_to_server()
+
         def _handle_route(route: Any) -> None:
-            r_url = route.request.url
+            nonlocal prefetched_top
+            req = route.request
+            r_url = req.url
             low_url = r_url.lower()
+            if (
+                prefetched_top is not None
+                and req.is_navigation_request()
+                and req.frame == page.main_frame
+                and _norm_url_for_match(r_url) == _norm_url_for_match(prefetched_top[0])
+            ):
+                _pf_url, pf_resp = prefetched_top
+                prefetched_top = None
+                try:
+                    route.fulfill(response=pf_resp)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        pf_resp.dispose()
+                    except Exception:
+                        pass
+                return
+
             if deny_all_non_file:
                 if low_url.startswith(("data:", "blob:")):
                     route.continue_()
@@ -2192,14 +1382,25 @@ def _audit_url_with_playwright(
                 route.continue_()
                 return
 
-            if not allow_external and not (allowed_origin is not None and _is_same_origin(r_url, allowed_origin)):
-                _abort_route(route, r_url)
-                return
-            if block_private_hops and _is_private_or_local_url(r_url):
+            if _has_unsafe_url_syntax(r_url):
                 blocked_redirects.append((url, r_url))
                 blocked_redirect_sources.add(r_url)
                 _abort_route(route, r_url)
                 return
+
+            if not allow_external and not (allowed_origin is not None and _is_same_origin(r_url, allowed_origin)):
+                _abort_route(route, r_url)
+                return
+            if block_private_hops:
+                cls = _classify_private_or_local(r_url, fail_closed_dns=True)
+                if cls == "private":
+                    blocked_redirects.append((url, r_url))
+                    blocked_redirect_sources.add(r_url)
+                    _abort_route(route, r_url)
+                    return
+                if cls == "dns_error":
+                    _abort_route(route, r_url, mark_offline=False)
+                    return
 
             # Fetch manually with max_redirects=0 so every 3xx hop is validated before following.
             try:
@@ -2209,14 +1410,19 @@ def _audit_url_with_playwright(
                 return
 
             cur_url = r_url
-            cur_method = (route.request.method or "GET").upper()
+            cur_method = (req.method or "GET").upper()
+            cur_headers = {
+                k: v for k, v in (req.headers or {}).items()
+                if k.lower() not in {"host", "content-length"}
+            }
+            cur_body: Any = req.post_data_buffer if cur_method not in {"GET", "HEAD"} else None
             hops = 0
             while resp.status in _REDIRECT_STATUSES:
                 loc = (resp.headers.get("location") or "").strip()
                 if not loc:
                     break
                 next_url = urljoin(cur_url, loc)
-                hop_block_private = block_private_hops or not _is_private_or_local_url(cur_url)
+                hop_block_private = block_private_hops or not _is_private_or_local_url(cur_url, fail_closed_dns=False)
                 if not _is_valid_http_redirect(
                     next_url,
                     allow_external=allow_external,
@@ -2246,12 +1452,20 @@ def _audit_url_with_playwright(
                     resp.dispose()
                 except Exception:
                     pass
+                if status_code == 303 or (status_code in (301, 302) and cur_method == "POST"):
+                    cur_method = "GET"
+                    cur_body = None
+                    cur_headers = {k: v for k, v in cur_headers.items() if k.lower() != "content-type"}
+                if not _is_same_origin(next_url, cur_url):
+                    cur_headers = {k: v for k, v in cur_headers.items() if k.lower() not in _CROSS_ORIGIN_STRIP_HEADERS}
                 try:
-                    if status_code == 303 or (status_code in (301, 302) and cur_method == "POST"):
-                        cur_method = "GET"
-                        resp = ctx.request.get(next_url, max_redirects=0)
-                    else:
-                        resp = route.fetch(url=next_url, max_redirects=0)
+                    resp = ctx.request.fetch(
+                        next_url,
+                        method=cur_method,
+                        headers=cur_headers,
+                        data=cur_body,
+                        max_redirects=0,
+                    )
                 except Exception:
                     _abort_route(route, next_url, mark_offline=False)
                     return
@@ -2269,7 +1483,7 @@ def _audit_url_with_playwright(
 
         def _handle_response(resp: Any) -> None:
             r_url = resp.url
-            if not offline and resp.status == 404 and "/api/" in r_url:
+            if is_ephemeral_local and not offline and resp.status == 404 and "/api/" in r_url:
                 api_404_urls.add(r_url)
                 return
             if resp.status >= 400 and r_url not in aborted_external:
@@ -2285,23 +1499,71 @@ def _audit_url_with_playwright(
         if vw <= 480:
             page.add_init_script(_CLS_INIT_JS)
 
-        page.route("**/*", _handle_route)
+        ctx.on("page", _on_popup)
+        ctx.route("**/*", _handle_route)
+        ctx.route_web_socket("**/*", _handle_ws_route)
         page.on("response", _handle_response)
         page.on("console", _handle_console)
         page.on("pageerror", lambda err: page_errors.append(str(err)))
 
-        blocked_top_nav = False
+        dom: dict[str, Any] | None = None
+        interactive_meta: dict[str, Any] | None = None
         try:
-            try:
-                page.goto(url, wait_until="domcontentloaded", timeout=20000)
-            except Exception:
-                if blocked_redirects:
-                    blocked_top_nav = True
+            nav_url = url
+            # Pre-resolve top-level HTTP(S) redirects so Chromium navigates to final_url (fixing base URI, cookies, origin).
+            if not deny_all_non_file and not is_ephemeral_local and _is_http_url(url):
+                if _has_unsafe_url_syntax(url) or (block_private_hops and _is_private_or_local_url(url, fail_closed_dns=True)):
+                    blocked_redirects.append((url, url))
+                    top_nav_blocked = True
                 else:
-                    raise
-            if not blocked_top_nav:
+                    cur_url = url
+                    hops = 0
+                    resp = ctx.request.get(cur_url, max_redirects=0)
+                    while resp.status in _REDIRECT_STATUSES:
+                        loc = (resp.headers.get("location") or "").strip()
+                        if not loc:
+                            break
+                        next_url = urljoin(cur_url, loc)
+                        hop_block_private = block_private_hops or not _is_private_or_local_url(cur_url, fail_closed_dns=False)
+                        if not _is_valid_http_redirect(
+                            next_url,
+                            allow_external=allow_external,
+                            allowed_origin=allowed_origin,
+                            block_private_dest=hop_block_private,
+                        ):
+                            try:
+                                resp.dispose()
+                            except Exception:
+                                pass
+                            blocked_redirects.append((cur_url, next_url))
+                            blocked_redirect_sources.add(cur_url)
+                            top_nav_blocked = True
+                            break
+                        hops += 1
+                        if hops > _MAX_REDIRECT_HOPS:
+                            try:
+                                resp.dispose()
+                            except Exception:
+                                pass
+                            blocked_redirects.append((cur_url, next_url))
+                            blocked_redirect_sources.add(cur_url)
+                            top_nav_blocked = True
+                            break
+                        try:
+                            resp.dispose()
+                        except Exception:
+                            pass
+                        resp = ctx.request.get(next_url, max_redirects=0)
+                        cur_url = next_url
+                    if not top_nav_blocked:
+                        nav_url = cur_url
+                        prefetched_top = [nav_url, resp]
+
+            if not top_nav_blocked:
+                page.goto(nav_url, wait_until="domcontentloaded", timeout=20000)
                 page.evaluate("() => window.scrollTo(0, 0)")
                 page.evaluate("() => document.fonts ? document.fonts.ready : Promise.resolve()")
+                want_rendered = vp_idx == 0 or baseline_raw is not None
                 dom = page.evaluate(
                     _DOM_AUDIT_JS,
                     {
@@ -2310,18 +1572,45 @@ def _audit_url_with_playwright(
                         "checkMobile": vw <= 480,
                         "checkRtl": True,
                         "checkTable": True,
+                        "collectRenderedText": want_rendered,
                     },
                 )
+                if isinstance(dom, dict):
+                    vp_vis = str(dom.get("renderedVisibleText") or "")
+                    vp_col = str(dom.get("renderedCollapsedText") or "")
+                    if vp_idx == 0:
+                        rendered_visible_text = vp_vis
+                        rendered_collapsed_text = vp_col
+                    if baseline_raw is not None:
+                        computed_dem = detect_demoted_from_rendered(
+                            baseline_raw,
+                            vp_vis,
+                            vp_col,
+                            baseline_suffix=baseline_suffix,
+                        )
+                        if computed_dem:
+                            for t in computed_dem:
+                                if t not in dem_list:
+                                    dem_list.append(t)
+                            recheck_hits = page.evaluate(_DEMOTED_RECHECK_JS, computed_dem) or []
+                            if recheck_hits:
+                                existing = list(dom.get("cloaked") or [])
+                                seen_sel = {c.get("selector") for c in existing}
+                                for rh in recheck_hits:
+                                    if rh.get("selector") not in seen_sel:
+                                        existing.append(rh)
+                                        seen_sel.add(rh.get("selector"))
+                                dom["cloaked"] = existing[:15]
                 if capture_html and not rendered_html:
                     rendered_html = page.content()
                 if save_shots_dir is not None:
-                    shot_file = save_shots_dir / f"{_safe_shot_stem(target_label)}_{vp_lbl}.png"
+                    shot_file = save_shots_dir / f"{_safe_shot_stem(effective_shot_label)}_{vp_lbl}.png"
                     page.screenshot(path=str(shot_file), full_page=False, animations="disabled", timeout=20000)
-                    screenshots[f"{target_label}@{vp_lbl}"] = str(shot_file)
+                    screenshots[f"{effective_shot_label}@{vp_lbl}"] = str(shot_file)
                 elif vw <= 480:
                     # Commit a compositor frame on mobile so load-time layout-shift entries flush for CLS.
                     page.screenshot(full_page=False, animations="disabled", timeout=20000)
-                if vw <= 480 and isinstance(dom.get("mobile"), dict):
+                if vw <= 480 and isinstance(dom, dict) and isinstance(dom.get("mobile"), dict):
                     cls_post = float(
                         page.evaluate(
                             """() => {
@@ -2340,8 +1629,7 @@ def _audit_url_with_playwright(
                         or 0.0
                     )
                     dom["mobile"]["cls"] = round(max(float(dom["mobile"].get("cls") or 0.0), cls_post), 4)
-                interactive_meta: dict[str, Any] | None = None
-                if interactive:
+                if interactive and isinstance(dom, dict):
                     int_findings, interactive_meta = _run_interactive_probe(
                         page,
                         target_label=target_label,
@@ -2357,25 +1645,60 @@ def _audit_url_with_playwright(
                     )
                     findings.extend(int_findings)
         finally:
+            if prefetched_top is not None:
+                try:
+                    prefetched_top[1].dispose()
+                except Exception:
+                    pass
+                prefetched_top = None
             ctx.close()
 
-        if blocked_top_nav:
+        for err, msg_url in console_errors[:10]:
+            if msg_url and (msg_url in aborted_external or msg_url in blocked_redirect_sources):
+                if "404" not in err:
+                    continue
+            if top_nav_blocked and "ERR_FAILED" in err:
+                continue
+            if is_ephemeral_local and not offline and msg_url and msg_url in api_404_urls and "404" in err and "status of 404" in err:
+                continue
+            findings.append(
+                Finding(
+                    rule="CONSOLE_ERROR",
+                    severity="error",
+                    target=target_label,
+                    viewport=vp_lbl,
+                    message=f"Browser console error: {err[:180]}",
+                )
+            )
+
+        for pe in page_errors[:5]:
+            findings.append(
+                Finding(
+                    rule="PAGE_RUNTIME_ERROR",
+                    severity="error",
+                    target=target_label,
+                    viewport=vp_lbl,
+                    message=f"Uncaught page runtime exception: {pe[:180]}",
+                )
+            )
+
+        if top_nav_blocked:
             break
 
-        vp_entry: dict[str, Any] = {
-            "vw": dom.get("vw"),
-            "scroll_w": dom.get("scrollW"),
-            "h_overflow_doc": bool(dom.get("hOverflowDoc")),
-            "broken_images": len(dom.get("brokenImages") or []),
-            "overlaps": len(dom.get("overlaps") or []),
-            "cloaked": len(dom.get("cloaked") or []),
-        }
-        if interactive_meta is not None:
-            vp_entry["interactive"] = interactive_meta
-        vp_metrics[vp_lbl] = vp_entry
+        if dom is not None:
+            vp_entry: dict[str, Any] = {
+                "vw": dom.get("vw"),
+                "scroll_w": dom.get("scrollW"),
+                "h_overflow_doc": bool(dom.get("hOverflowDoc")),
+                "broken_images": len(dom.get("brokenImages") or []),
+                "overlaps": len(dom.get("overlaps") or []),
+                "cloaked": len(dom.get("cloaked") or []),
+            }
+            if interactive_meta is not None:
+                vp_entry["interactive"] = interactive_meta
+            vp_metrics[vp_lbl] = vp_entry
 
-        findings.extend(
-            _emit_dom_core_findings(
+            dom_findings = _emit_dom_core_findings(
                 dom,
                 target_label=target_label,
                 vp_lbl=vp_lbl,
@@ -2384,8 +1707,17 @@ def _audit_url_with_playwright(
                 aborted_external=aborted_external,
                 include_non_core=True,
             )
-        )
-        findings.extend(_check_contrast_pairs(dom.get("contrastPairs") or [], target_label, vp_lbl))
+            findings.extend(dom_findings)
+            findings.extend(
+                _emit_rendered_debug_leaks(
+                    dom.get("renderedDebugLeaks") or [],
+                    dom_findings,
+                    target_label=target_label,
+                    vp_lbl=vp_lbl,
+                )
+            )
+            findings.extend(_check_low_alpha_candidates(dom.get("lowAlphaCandidates") or [], target_label, vp_lbl))
+            findings.extend(_check_contrast_pairs(dom.get("contrastPairs") or [], target_label, vp_lbl))
 
     seen_redir: set[tuple[str, str]] = set()
     for src, dst in blocked_redirects:
@@ -2415,34 +1747,7 @@ def _audit_url_with_playwright(
             )
         )
 
-    for err, msg_url in console_errors[:10]:
-        if msg_url and (msg_url in aborted_external or msg_url in blocked_redirect_sources):
-            if "404" not in err:
-                continue
-        if blocked_redirects and "ERR_FAILED" in err:
-            continue
-        if not offline and msg_url and msg_url in api_404_urls and "404" in err and "status of 404" in err:
-            continue
-        findings.append(
-            Finding(
-                rule="CONSOLE_ERROR",
-                severity="error",
-                target=target_label,
-                message=f"Browser console error: {err[:180]}",
-            )
-        )
-
-    for pe in page_errors[:5]:
-        findings.append(
-            Finding(
-                rule="PAGE_RUNTIME_ERROR",
-                severity="error",
-                target=target_label,
-                message=f"Uncaught page runtime exception: {pe[:180]}",
-            )
-        )
-
-    return findings, screenshots, vp_metrics, rendered_html
+    return findings, screenshots, vp_metrics, rendered_html, rendered_visible_text, rendered_collapsed_text
 
 
 def _is_http_url(target: str) -> bool:
@@ -2492,6 +1797,15 @@ def check_page(
     shots_dir = Path(save_shots_dir).resolve() if save_shots_dir else None
     report = CheckReport(targets=[], viewports=vp_labels)
 
+    baseline_raw: str | None = None
+    baseline_suffix = ".html"
+    if baseline:
+        bp = Path(baseline)
+        if not bp.is_file():
+            raise FileNotFoundError(f"Baseline file not found: {bp}")
+        baseline_raw = bp.read_text(encoding="utf-8", errors="replace")
+        baseline_suffix = bp.suffix
+
     target_str = str(target)
     if _is_http_url(target_str):
         u = urlsplit(target_str)
@@ -2503,10 +1817,11 @@ def check_page(
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True, args=["--force-device-scale-factor=1", "--disable-gpu-sandbox"])
             try:
-                pw_findings, shots, vp_metrics, rendered_html = _audit_url_with_playwright(
+                pw_findings, shots, vp_metrics, rendered_html, vis_txt, _col_txt = _audit_url_with_playwright(
                     browser,
                     target_str,
                     target_label=target_str,
+                    shot_label=target_str,
                     viewports=vps,
                     offline=offline,
                     allow_external=eff_allow_ext,
@@ -2516,23 +1831,49 @@ def check_page(
                     allowed_file_root=None,
                     allowed_origin=origin,
                     capture_html=True,
+                    baseline_raw=baseline_raw,
+                    baseline_suffix=baseline_suffix,
                     interactive=interactive,
                     interactive_max_steps=interactive_max_steps,
                     is_ephemeral_local=False,
                 )
             finally:
                 browser.close()
-        if rendered_html:
+        if vis_txt:
+            if baseline_raw is not None:
+                report.findings.extend(
+                    diff_rendered_facts(
+                        baseline_raw,
+                        vis_txt,
+                        baseline_suffix=baseline_suffix,
+                        target=target_str,
+                        required_literals=required_literals,
+                    )
+                )
+            elif required_literals:
+                report.findings.extend(
+                    diff_rendered_facts(
+                        "",
+                        vis_txt,
+                        baseline_suffix=".html",
+                        target=target_str,
+                        required_literals=required_literals,
+                    )
+                )
+        elif rendered_html:
             st_leaks = check_debug_token_leaks(rendered_html, target=target_str)
             report.findings.extend(_dedup_static_debug_leaks(st_leaks, pw_findings))
-            if baseline:
-                b_findings, _dem = _baseline_findings_and_demotions(
-                    rendered_html,
-                    target_label=target_str,
-                    baseline_path=baseline,
-                    required_literals=required_literals,
+            if baseline_raw is not None:
+                report.findings.extend(
+                    diff_facts(
+                        baseline_raw,
+                        rendered_html,
+                        baseline_suffix=baseline_suffix,
+                        candidate_suffix=".html",
+                        target=target_str,
+                        required_literals=required_literals,
+                    )
                 )
-                report.findings.extend(b_findings)
             elif required_literals:
                 report.findings.extend(
                     diff_facts(
@@ -2553,40 +1894,22 @@ def check_page(
     if not html_path.is_file():
         raise FileNotFoundError(f"HTML file not found: {html_path}")
     html_text = html_path.read_text(encoding="utf-8", errors="replace")
-    label = html_path.name
+    shot_label = html_path.name
+    finding_label = _display_target_label(html_path, target)
     report.targets.append(str(html_path))
-    st_leaks = check_debug_token_leaks(html_text, target=label)
+    # Let Chromium compute rendered demoted tokens directly (never feed static CSS regexes into browser runs).
     demoted_tokens: list[str] = []
-    if baseline or required_literals:
-        if baseline:
-            b_findings, demoted_tokens = _baseline_findings_and_demotions(
-                html_text,
-                target_label=label,
-                baseline_path=baseline,
-                required_literals=required_literals,
-            )
-            report.findings.extend(b_findings)
-        else:
-            report.findings.extend(
-                diff_facts(
-                    "",
-                    html_text,
-                    baseline_suffix=".html",
-                    candidate_suffix=".html",
-                    target=label,
-                    required_literals=required_literals,
-                )
-            )
 
     eff_allow_ext = False if allow_external is None else bool(allow_external)
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True, args=["--force-device-scale-factor=1", "--disable-gpu-sandbox"])
         try:
             if offline:
-                pw_findings, shots, vp_metrics, _ = _audit_url_with_playwright(
+                pw_findings, shots, vp_metrics, _, vis_txt, _ = _audit_url_with_playwright(
                     browser,
                     html_path.as_uri(),
-                    target_label=label,
+                    target_label=finding_label,
+                    shot_label=shot_label,
                     viewports=vps,
                     offline=True,
                     allow_external=False,
@@ -2596,6 +1919,8 @@ def check_page(
                     allowed_file_root=html_path.parent,
                     allowed_origin=None,
                     demoted_tokens=demoted_tokens,
+                    baseline_raw=baseline_raw,
+                    baseline_suffix=baseline_suffix,
                     interactive=interactive,
                     interactive_max_steps=interactive_max_steps,
                     is_ephemeral_local=False,
@@ -2603,10 +1928,11 @@ def check_page(
                 transport = "file_offline"
             else:
                 with _ephemeral_http_server(html_path.parent) as base_url:
-                    pw_findings, shots, vp_metrics, _ = _audit_url_with_playwright(
+                    pw_findings, shots, vp_metrics, _, vis_txt, _ = _audit_url_with_playwright(
                         browser,
                         f"{base_url}/{quote(html_path.name, safe='')}",
-                        target_label=label,
+                        target_label=finding_label,
+                        shot_label=shot_label,
                         viewports=vps,
                         offline=False,
                         allow_external=eff_allow_ext,
@@ -2616,6 +1942,8 @@ def check_page(
                         allowed_file_root=None,
                         allowed_origin=base_url,
                         demoted_tokens=demoted_tokens,
+                        baseline_raw=baseline_raw,
+                        baseline_suffix=baseline_suffix,
                         interactive=interactive,
                         interactive_max_steps=interactive_max_steps,
                         is_ephemeral_local=True,
@@ -2624,10 +1952,56 @@ def check_page(
         finally:
             browser.close()
 
-    report.findings.extend(_dedup_static_debug_leaks(st_leaks, pw_findings))
+    if baseline_raw is not None:
+        if vis_txt:
+            report.findings.extend(
+                diff_rendered_facts(
+                    baseline_raw,
+                    vis_txt,
+                    baseline_suffix=baseline_suffix,
+                    target=finding_label,
+                    required_literals=required_literals,
+                )
+            )
+        else:
+            report.findings.extend(
+                diff_facts(
+                    baseline_raw,
+                    html_text,
+                    baseline_suffix=baseline_suffix,
+                    candidate_suffix=".html",
+                    target=finding_label,
+                    required_literals=required_literals,
+                )
+            )
+    elif required_literals:
+        if vis_txt:
+            report.findings.extend(
+                diff_rendered_facts(
+                    "",
+                    vis_txt,
+                    baseline_suffix=".html",
+                    target=finding_label,
+                    required_literals=required_literals,
+                )
+            )
+        else:
+            report.findings.extend(
+                diff_facts(
+                    "",
+                    html_text,
+                    baseline_suffix=".html",
+                    candidate_suffix=".html",
+                    target=finding_label,
+                    required_literals=required_literals,
+                )
+            )
+    if not vis_txt:
+        st_leaks = check_debug_token_leaks(html_text, target=finding_label)
+        report.findings.extend(_dedup_static_debug_leaks(st_leaks, pw_findings))
     report.findings.extend(pw_findings)
     report.screenshots.update(shots)
-    report.metrics[label] = {"transport": transport, "viewports": vp_metrics}
+    report.metrics[shot_label] = {"transport": transport, "viewports": vp_metrics}
     return report
 
 
@@ -2657,6 +2031,15 @@ def check_site(
     transport = "http_local_offline" if offline else "http_local"
     report = CheckReport(targets=[], viewports=vp_labels)
 
+    baseline_raw: str | None = None
+    baseline_suffix = ".html"
+    if baseline:
+        bp = Path(baseline)
+        if not bp.is_file():
+            raise FileNotFoundError(f"Baseline file not found: {bp}")
+        baseline_raw = bp.read_text(encoding="utf-8", errors="replace")
+        baseline_suffix = bp.suffix
+
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True, args=["--force-device-scale-factor=1", "--disable-gpu-sandbox"])
         try:
@@ -2668,33 +2051,15 @@ def check_site(
                     if not html_path.is_file():
                         raise FileNotFoundError(f"Site entry HTML not found: {html_path}")
                     rel = html_path.relative_to(site_root).as_posix()
+                    finding_label = _display_target_label(html_path, Path(root) / rel)
                     report.targets.append(str(html_path))
                     html_text = html_path.read_text(encoding="utf-8", errors="replace")
-                    st_leaks = check_debug_token_leaks(html_text, target=rel)
                     demoted_tokens: list[str] = []
-                    if baseline:
-                        b_findings, demoted_tokens = _baseline_findings_and_demotions(
-                            html_text,
-                            target_label=rel,
-                            baseline_path=baseline,
-                            required_literals=required_literals,
-                        )
-                        report.findings.extend(b_findings)
-                    elif required_literals:
-                        report.findings.extend(
-                            diff_facts(
-                                "",
-                                html_text,
-                                baseline_suffix=".html",
-                                candidate_suffix=".html",
-                                target=rel,
-                                required_literals=required_literals,
-                            )
-                        )
-                    pw_findings, shots, vp_metrics, _ = _audit_url_with_playwright(
+                    pw_findings, shots, vp_metrics, _, vis_txt, _ = _audit_url_with_playwright(
                         browser,
                         f"{base_url}/{quote(rel, safe='/')}",
-                        target_label=rel,
+                        target_label=finding_label,
+                        shot_label=rel,
                         viewports=vps,
                         offline=bool(offline),
                         allow_external=eff_allow_ext,
@@ -2704,11 +2069,59 @@ def check_site(
                         allowed_file_root=None,
                         allowed_origin=base_url,
                         demoted_tokens=demoted_tokens,
+                        baseline_raw=baseline_raw,
+                        baseline_suffix=baseline_suffix,
                         interactive=interactive,
                         interactive_max_steps=interactive_max_steps,
                         is_ephemeral_local=True,
                     )
-                    report.findings.extend(_dedup_static_debug_leaks(st_leaks, pw_findings))
+                    if baseline_raw is not None:
+                        if vis_txt:
+                            report.findings.extend(
+                                diff_rendered_facts(
+                                    baseline_raw,
+                                    vis_txt,
+                                    baseline_suffix=baseline_suffix,
+                                    target=finding_label,
+                                    required_literals=required_literals,
+                                )
+                            )
+                        else:
+                            report.findings.extend(
+                                diff_facts(
+                                    baseline_raw,
+                                    html_text,
+                                    baseline_suffix=baseline_suffix,
+                                    candidate_suffix=".html",
+                                    target=finding_label,
+                                    required_literals=required_literals,
+                                )
+                            )
+                    elif required_literals:
+                        if vis_txt:
+                            report.findings.extend(
+                                diff_rendered_facts(
+                                    "",
+                                    vis_txt,
+                                    baseline_suffix=".html",
+                                    target=finding_label,
+                                    required_literals=required_literals,
+                                )
+                            )
+                        else:
+                            report.findings.extend(
+                                diff_facts(
+                                    "",
+                                    html_text,
+                                    baseline_suffix=".html",
+                                    candidate_suffix=".html",
+                                    target=finding_label,
+                                    required_literals=required_literals,
+                                )
+                            )
+                    if not vis_txt:
+                        st_leaks = check_debug_token_leaks(html_text, target=finding_label)
+                        report.findings.extend(_dedup_static_debug_leaks(st_leaks, pw_findings))
                     report.findings.extend(pw_findings)
                     report.screenshots.update(shots)
                     report.metrics[rel] = {"transport": transport, "viewports": vp_metrics}
