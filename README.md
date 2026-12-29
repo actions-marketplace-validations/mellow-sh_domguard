@@ -8,7 +8,7 @@ Accessibility-tree tools are good for clicking through a UI, but they do not see
 
 This tool loads each page in Chromium at desktop, tablet, and phone viewports (`1440x900`, `1024x768`, and `390x844` by default). It inspects computed styles and element bounding boxes directly across light DOM and open Shadow DOM, prints actionable CSS selectors for failures, and returns a non-zero exit code when an error rule fires.
 
-![Mobile screenshot of the bundled broken agent-edit example](docs/demos/broken.html_390x844.png)
+![Before and after mobile check](docs/demos/before-after.png)
 
 ## Install
 

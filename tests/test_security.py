@@ -84,7 +84,7 @@ def test_check_site_rejects_entry_path_traversal_unc_and_nul(tmp_path: Path) -> 
     site = tmp_path / "site"
     site.mkdir()
     (tmp_path / "outside.html").write_text("<h1>secret</h1>", encoding="utf-8")
-    for bad in ("../outside.html", r"\\server\share\x.html", "//host/x.html", "index\x00.html", "C:\\Windows\\win.ini", "."):
+    for bad in ("../outside.html", r"\\server\share\x.html", "//host/x.html", "index\x00.html", "C:\\Windows\\win.ini", "C:index.html", "."):
         assert _resolve_contained_site_entry(site, bad) is None, bad
         with pytest.raises(ValueError, match="escapes site root"):
             check_site(site, entry_paths=[bad])

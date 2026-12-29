@@ -48,6 +48,7 @@ _GRAD_SKIP_PREFIX_RE = re.compile(
 _GRAD_STOP_POS_RE = re.compile(r"(?:\s+(?:[-+]?\d*\.?\d+(?:%|px|em|rem|vw|vh|deg|grad|rad|turn)|calc\([^)]*\)))+$", re.IGNORECASE)
 _INTERACTIVE_SKIP_RE = re.compile(r"\b(delete|remove|logout|log out|sign out|reset|destroy|drop|wipe)\b", re.IGNORECASE)
 _CROSS_ORIGIN_STRIP_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
 
 class _QuietHandler(SimpleHTTPRequestHandler):
@@ -112,7 +113,7 @@ def _resolve_contained_site_entry(site_root: Path, entry: str) -> Path | None:
     if not rel:
         return None
     cand_part = Path(rel)
-    if cand_part.is_absolute() or cand_part.drive:
+    if cand_part.is_absolute() or cand_part.drive or _DRIVE_PREFIX_RE.match(rel):
         return None
     try:
         ep = (root / cand_part).resolve()
