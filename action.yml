@@ -1,4 +1,4 @@
-name: "domguard"
+name: "domguard Check"
 description: "Check rendered HTML layout, RTL/bidi, anti-cloaking, WCAG contrast, and factual preservation with headless Chromium."
 author: "mellow-sh"
 

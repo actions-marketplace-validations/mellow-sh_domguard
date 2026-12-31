@@ -8,7 +8,7 @@ Accessibility-tree tools are good for clicking through a UI, but they do not see
 
 This tool loads each page in Chromium at desktop, tablet, and phone viewports (`1440x900`, `1024x768`, and `390x844` by default). It inspects computed styles and element bounding boxes directly across light DOM and open Shadow DOM, prints actionable CSS selectors for failures, and returns a non-zero exit code when an error rule fires.
 
-![Before and after mobile check](docs/demos/before-after.png)
+![Before and after mobile check](https://raw.githubusercontent.com/mellow-sh/domguard/main/docs/demos/before-after.png)
 
 ## Install
 
@@ -93,7 +93,7 @@ domguard diff docs/old.md docs/new.md --require "SLA-24h"
 | `RTL_GLYPH_CLIPPED` | error | RTL/BiDi text clips vertically (runs only when `dir="rtl"` or Arabic/Hebrew text is present). |
 | `RTL_BIDI_OVERFLOW` | error | Mixed RTL/LTR token overflows horizontally without a scroll wrapper. |
 | `RTL_DIRECTIONAL_MISALIGN` | warn | Explicit RTL block sets `text-align: left` or RTL nav shows an unflipped right chevron. |
-| `RTL_BIDI_UNISOLATED` | error | Unisolated LTR phone, price, order ID, URL/email, or multi-word Latin product name inside effective `dir="rtl"` without `<bdi>`, `dir="ltr"`/`auto`, or explicit `unicode-bidi` isolation. |
+| `RTL_BIDI_UNISOLATED` | error | Unisolated LTR phone, price, order ID, URL, email, or multi-word Latin product name inside effective `dir="rtl"` without `<bdi>`, `dir="ltr"`, `dir="auto"`, or explicit `unicode-bidi` isolation. |
 | `STRESS_RTL` | error / warn | Opt-in `--stress-rtl`: overflow, clip, overlap, or truncation introduced only when visible RTL slots receive long mixed Arabic/LTR text. |
 | `INTERACTIVE_MODAL_OCCLUSION_TRAP` | error | Opt-in `--interactive`: open dialog/modal center or close control is covered by another element. |
 | `INTERACTIVE_BROKEN_REQUEST` | error | Opt-in `--interactive`: HTTP `>= 400` response during load or after clicking a control. |
@@ -106,12 +106,12 @@ domguard diff docs/old.md docs/new.md --require "SLA-24h"
 
 ## RTL bidi isolation and `--stress-rtl`
 
-Short Arabic mock strings can pass geometry checks while hiding real production defects. `domguard` checks RTL pages in two ways:
+Short Arabic mock strings can pass layout checks while hiding real bugs. `domguard` adds two RTL checks.
 
-1. **Default bidi isolation rule (`RTL_BIDI_UNISOLATED`):** When a visible element sits inside effective `dir="rtl"`, `domguard` flags unisolated international phone numbers, formatted prices/currencies, order or tracking IDs, URLs/emails, and multi-word Latin product names (such as `iPhone 16 Pro Max 256GB`). Wrap mixed LTR tokens in `<bdi>`, `dir="ltr"`, `dir="auto"`, or an inline element with `unicode-bidi: isolate`. Block-level browser default `unicode-bidi: isolate` on elements like `<p>` or `<div>` does not count as isolating inline tokens inside them.
-2. **Opt-in stress pass (`--stress-rtl`, default off):** After normal checks finish, `domguard` swaps visible leaf RTL slots in memory (skipping `<input>`, `<textarea>`, `<select>`, `<script>`, `<style>`, `<code>`, `<pre>`, `[contenteditable]`, and hidden nodes) with long Arabic diacritics, mixed English product names, prices, phone/order IDs, and unbroken email/SKU strings. It re-runs geometry checks, reports only newly introduced failures as `STRESS_RTL` with before/after context, and restores the original DOM afterward. No clicks, submits, or network requests occur.
+- `RTL_BIDI_UNISOLATED` (default on) checks elements inside effective `dir="rtl"`. It flags unisolated phone numbers, prices, order IDs, URLs, emails, and multi-word English product names. Wrap mixed tokens in `<bdi>`, `dir="ltr"`, or `dir="auto"`. Inline elements can also use `unicode-bidi: isolate`. Browser default isolation on block tags such as `<p>` or `<div>` does not isolate inline text inside them.
+- `--stress-rtl` (default off) swaps visible leaf RTL text in memory after normal checks finish. The replacement text mixes long Arabic diacritics, English product names, prices, phone numbers, order IDs, and long emails. Form inputs, code blocks, scripts, styles, editable regions, and hidden elements are left untouched. `domguard` re-runs layout checks, reports only new failures as `STRESS_RTL`, and restores the original DOM afterward. No clicks, submits, or network requests run.
 
-To keep flexible RTL cards resilient under long mixed text, combine `<bdi>` or `dir="ltr"` on mixed tokens with `min-width: 0` on flex/grid items and `overflow-wrap: anywhere` on text containers.
+When building flexible RTL cards, add `min-width: 0` on flex and grid children. Pair that with `overflow-wrap: anywhere` on text containers and `<bdi>` or `dir="ltr"` around mixed tokens.
 
 ## Output formats and exit codes
 
@@ -129,7 +129,7 @@ To keep flexible RTL cards resilient under long mixed text, combine `<bdi>` or `
 
 ## Claude Code hook
 
-Copy [`examples/claude_code_hook.json`](examples/claude_code_hook.json) into your project settings to run `domguard hook` automatically whenever Claude Code edits an HTML file (exits `2` with findings on `stderr` on blocking errors after `uv tool install` and `domguard install-browsers`).
+Copy [`examples/claude_code_hook.json`](https://github.com/mellow-sh/domguard/blob/main/examples/claude_code_hook.json) into your project settings to run `domguard hook` automatically whenever Claude Code edits an HTML file (exits `2` with findings on `stderr` on blocking errors after `uv tool install` and `domguard install-browsers`).
 
 ## MCP server
 
@@ -154,10 +154,25 @@ The CLI also includes a stdio JSON-RPC 2.0 server with two tools: `domguard_chec
     target: ./dist
     viewports: 1440x900,1024x768,390x844
     baseline: ./baseline/index.html
+    stress-rtl: "false"
     save-shots: .domguard-shots
 ```
 
 If a run fails with screenshot output enabled, the action uploads the rendered PNG files as an artifact named `domguard-screenshots`.
+
+| Input | Default | Description |
+| --- | --- | --- |
+| `target` | `.` | HTML file path, static site directory, or http(s) URL to check. |
+| `entry` | `""` | Comma-separated entry HTML paths when `target` is a directory. |
+| `viewports` | `1440x900,1024x768,390x844` | Comma-separated `WxH` viewports. |
+| `baseline` | `""` | Optional baseline HTML or Markdown path for fact preservation. |
+| `offline` | `"false"` | Fail on any external network request during rendering. |
+| `allow-external` | `""` | Override external CDN, font, or image fetches (`"true"` or `"false"`). |
+| `strict` | `"false"` | Fail the action on warnings as well as errors. |
+| `interactive` | `"false"` | Run opt-in click probe for tabs, disclosures, and modals. |
+| `stress-rtl` | `"false"` | Run opt-in in-memory Arabic and mixed-LTR text stress pass. |
+| `save-shots` | `""` | Optional directory to save viewport PNG screenshots. |
+| `version` | `v0.2.2` | `domguard` version or git ref to install. |
 
 ## Python API
 
@@ -183,4 +198,4 @@ Offline mode works on single HTML files (`file://`) and directory targets (loopb
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/mellow-sh/domguard/blob/main/LICENSE).
