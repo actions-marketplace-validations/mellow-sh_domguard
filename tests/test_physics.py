@@ -695,3 +695,187 @@ def test_review2_gradients_opacity_single_alpha_scale_rtl_clip_and_mobile_leak(t
     rep_brk = check_page(EXAMPLES_DIR / "broken.html", viewports=[(1440, 900)])
     dbg_msgs = " | ".join(f.message for f in rep_brk.findings if f.rule == "RAW_DEBUG_TOKEN_LEAK")
     assert "[object Object]" in dbg_msgs and "ErrQueueTimeout" in dbg_msgs, dbg_msgs
+
+
+def test_rtl_bidi_isolation_and_stress_rtl_before_after(tmp_path: Path) -> None:
+    # 1) Short 2-word Arabic RTL card passes normal checks, but fails --stress-rtl on real long mixed text.
+    short_card = tmp_path / "rtl_short_card.html"
+    short_card.write_text(
+        """<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><style>
+          * { box-sizing: border-box; }
+          body { margin: 0; padding: 16px; background: #ffffff; color: #111827; font-family: system-ui, sans-serif; }
+          .row { display: flex; gap: 12px; max-width: 340px; }
+          .card { border: 1px solid #d4d4d8; border-radius: 10px; padding: 14px; background: #f8fafc; }
+          .card-title { margin: 0 0 8px; font-size: 18px; line-height: 1.3; height: 24px; overflow: hidden; }
+          .card-meta { margin: 0; font-size: 14px; line-height: 1.5; white-space: nowrap; }
+        </style></head><body>
+          <div class="row">
+            <article class="card">
+              <h2 class="card-title">سماعات ذكية</h2>
+              <p class="card-meta">شحن سريع</p>
+            </article>
+          </div>
+        </body></html>""",
+        encoding="utf-8",
+    )
+    rep_short_off = check_page(short_card, viewports=[(1440, 900), (390, 844)])
+    assert rep_short_off.error_count == 0 and rep_short_off.warn_count == 0, rep_short_off.findings
+
+    rep_short_stress = check_page(short_card, viewports=[(1440, 900), (390, 844)], stress_rtl=True)
+    stress_findings = [f for f in rep_short_stress.findings if f.rule == "STRESS_RTL"]
+    assert stress_findings, f"Expected STRESS_RTL findings, got: {rep_short_stress.findings}"
+    stress_msgs = " | ".join(f.message for f in stress_findings)
+    assert "RTL_GLYPH_CLIPPED" in stress_msgs or "TEXT_CLIPPED_OVERFLOW_HIDDEN" in stress_msgs, stress_msgs
+    assert "RTL_BIDI_OVERFLOW" in stress_msgs or "HORIZONTAL_VIEWPORT_OVERFLOW" in stress_msgs, stress_msgs
+    for vp in ("1440x900", "390x844"):
+        st_meta = rep_short_stress.metrics[short_card.name]["viewports"][vp]["stress_rtl"]
+        assert st_meta["applied"] is True and st_meta["restored"] is True and st_meta["slots_swapped"] >= 2
+
+    # 2) Wide RTL card with unisolated mixed LTR tokens passes geometry checks, fails RTL_BIDI_UNISOLATED.
+    uniso_card = tmp_path / "rtl_unisolated.html"
+    uniso_card.write_text(
+        """<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><style>
+          * { box-sizing: border-box; }
+          body { margin: 0; padding: 20px; background: #ffffff; color: #111827; font-family: system-ui, sans-serif; line-height: 1.7; }
+          .card { max-width: 720px; border: 1px solid #d4d4d8; border-radius: 10px; padding: 20px; overflow-wrap: anywhere; }
+          .card h2 { margin: 0 0 8px; font-size: 20px; }
+          .card p { margin: 0 0 8px; font-size: 15px; }
+          .iso { unicode-bidi: isolate; }
+        </style></head><body>
+          <article class="card">
+            <h2 class="u-product">سماعات لاسلكية احترافية iPhone 16 Pro Max 256GB إصدار محدود</h2>
+            <p class="u-price">السعر الإجمالي: 1,250.50 EGP ($129.99) شامل الضريبة</p>
+            <p class="u-phone">للدعم الفني: +20 100 123 4567</p>
+            <p class="u-order">رقم الطلب #ORD-2026-00942</p>
+            <p class="u-email">البريد: support.enterprise.orders@mellow-example.invalid</p>
+            <p class="u-nested">السعر النهائي: <span class="nested-price">$129.99</span></p>
+            <p class="ok-isolated">معزول: <bdi>+20 100 555 0100</bdi> | <span dir="ltr">$49.99</span> | <span dir="auto">#ORD-2026-00100</span> | <span class="iso">iPhone 16 Pro Max 256GB</span></p>
+          </article>
+        </body></html>""",
+        encoding="utf-8",
+    )
+    rep_uniso = check_page(uniso_card, viewports=[(1440, 900)])
+    bidi_findings = [f for f in rep_uniso.findings if f.rule == "RTL_BIDI_UNISOLATED"]
+    bidi_msgs = " | ".join(f.message for f in bidi_findings)
+    bidi_sels = " | ".join(f.selector for f in bidi_findings)
+    assert "phone" in bidi_msgs and "+20 100 123 4567" in bidi_msgs, bidi_findings
+    assert "price" in bidi_msgs and "1,250.50 EGP" in bidi_msgs and "$129.99" in bidi_msgs, bidi_findings
+    assert "order_id" in bidi_msgs and "#ORD-2026-00942" in bidi_msgs, bidi_findings
+    assert "url_or_email" in bidi_msgs and "support.enterprise.orders@mellow-example.invalid" in bidi_msgs, bidi_findings
+    assert "product_name" in bidi_msgs and "iPhone 16 Pro Max 256GB" in bidi_msgs, bidi_findings
+    assert "nested-price" in bidi_sels, bidi_findings
+    assert "ok-isolated" not in bidi_sels, bidi_findings
+    assert all("<bdi>" in f.message and 'dir="ltr"' in f.message and "unicode-bidi: isolate" in f.message for f in bidi_findings)
+
+    # 3) Properly isolated + resilient card passes normal, bidi, and --stress-rtl with 0 findings.
+    fixed_card = tmp_path / "rtl_fixed_card.html"
+    fixed_card.write_text(
+        """<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><style>
+          * { box-sizing: border-box; }
+          body { margin: 0; padding: 16px; background: #ffffff; color: #111827; font-family: system-ui, sans-serif; line-height: 1.7; }
+          .row { display: flex; max-width: 100%; }
+          .card { flex: 1 1 auto; min-width: 0; max-width: 720px; border: 1px solid #d4d4d8; border-radius: 10px; padding: 16px; background: #f8fafc; overflow-wrap: anywhere; }
+          .card h2 { margin: 0 0 8px; font-size: 18px; line-height: 1.65; overflow-wrap: anywhere; }
+          .card p { margin: 0 0 8px; font-size: 14px; line-height: 1.7; overflow-wrap: anywhere; }
+        </style></head><body>
+          <div class="row">
+            <article class="card">
+              <h2 class="card-title">سماعات ذكية <bdi dir="ltr">iPhone 16 Pro Max 256GB</bdi></h2>
+              <p class="card-price">السعر الإجمالي: <bdi dir="ltr">1,250.50 EGP ($129.99)</bdi> شامل الضريبة</p>
+              <p class="card-phone">للدعم الفني: <span dir="ltr">+20 100 123 4567</span> | طلب <bdi>#ORD-2026-00942</bdi></p>
+              <p class="card-email">البريد: <bdi dir="ltr">support.enterprise.orders@mellow-example.invalid</bdi></p>
+              <p class="card-meta">شحن سريع</p>
+            </article>
+          </div>
+        </body></html>""",
+        encoding="utf-8",
+    )
+    rep_fixed = check_page(fixed_card, viewports=[(1440, 900), (390, 844)], stress_rtl=True)
+    assert rep_fixed.error_count == 0, f"Unexpected errors on fixed RTL card: {rep_fixed.findings}"
+    assert rep_fixed.warn_count == 0, f"Unexpected warnings on fixed RTL card: {rep_fixed.findings}"
+
+
+def test_stress_rtl_safety_and_dom_restoration(tmp_path: Path) -> None:
+    from playwright.sync_api import sync_playwright
+
+    from domguard._dom_scripts import _STRESS_RTL_APPLY_JS, _STRESS_RTL_RESTORE_JS
+
+    page_file = tmp_path / "rtl_safety.html"
+    page_file.write_text(
+        """<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><style>
+          body { margin: 0; padding: 16px; background: #fff; color: #111; font-family: system-ui, sans-serif; line-height: 1.7; overflow-wrap: anywhere; }
+          .hidden-note { display: none; }
+        </style></head><body>
+          <h1 id="title">عنوان قصير</h1>
+          <p id="desc">وصف مختصر</p>
+          <input id="inp" value="قيمة الإدخال">
+          <textarea id="ta">نص داخل مربع</textarea>
+          <select id="sel"><option value="1">خيار واحد</option></select>
+          <code id="cd">code_token</code>
+          <pre id="pr">pre_token</pre>
+          <div id="ce" contenteditable="true">محتوى قابل للتعديل</div>
+          <p id="hid" class="hidden-note">مخفي</p>
+          <script id="sc">window.__keepMe = "orig_script";</script>
+          <style id="st">.keep-style { color: inherit; }</style>
+        </body></html>""",
+        encoding="utf-8",
+    )
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 720})
+            page.goto(page_file.as_uri(), wait_until="domcontentloaded")
+            before = page.evaluate(
+                """() => ({
+                  title: document.getElementById('title').textContent,
+                  desc: document.getElementById('desc').textContent,
+                  inp: document.getElementById('inp').value,
+                  ta: document.getElementById('ta').value,
+                  sel: document.getElementById('sel').options[0].textContent,
+                  cd: document.getElementById('cd').textContent,
+                  pr: document.getElementById('pr').textContent,
+                  ce: document.getElementById('ce').textContent,
+                  hid: document.getElementById('hid').textContent,
+                  sc: document.getElementById('sc').textContent,
+                  st: document.getElementById('st').textContent,
+                })"""
+            )
+            apply_res = page.evaluate(_STRESS_RTL_APPLY_JS)
+            assert apply_res["applied"] is True and apply_res["swappedCount"] == 2, apply_res
+            during = page.evaluate(
+                """() => ({
+                  title: document.getElementById('title').textContent,
+                  desc: document.getElementById('desc').textContent,
+                  inp: document.getElementById('inp').value,
+                  ta: document.getElementById('ta').value,
+                  sel: document.getElementById('sel').options[0].textContent,
+                  cd: document.getElementById('cd').textContent,
+                  pr: document.getElementById('pr').textContent,
+                  ce: document.getElementById('ce').textContent,
+                  hid: document.getElementById('hid').textContent,
+                  sc: document.getElementById('sc').textContent,
+                  st: document.getElementById('st').textContent,
+                })"""
+            )
+            assert during["title"] != before["title"] and during["desc"] != before["desc"]
+            for key in ("inp", "ta", "sel", "cd", "pr", "ce", "hid", "sc", "st"):
+                assert during[key] == before[key], f"Protected node {key} mutated: {before[key]!r} -> {during[key]!r}"
+
+            restore_res = page.evaluate(_STRESS_RTL_RESTORE_JS)
+            assert restore_res["restoredCount"] == 2
+            after = page.evaluate(
+                """() => ({
+                  title: document.getElementById('title').textContent,
+                  desc: document.getElementById('desc').textContent,
+                  hasBackup: '__domguardStressRtlBackup' in window,
+                })"""
+            )
+            assert after["title"] == before["title"]
+            assert after["desc"] == before["desc"]
+            assert after["hasBackup"] is False
+        finally:
+            browser.close()
+
+    rep_offline = check_page(page_file, offline=True, stress_rtl=True, viewports=[(1280, 720)])
+    assert not any(f.rule == "OFFLINE_ASSET_LEAK" for f in rep_offline.findings), rep_offline.findings

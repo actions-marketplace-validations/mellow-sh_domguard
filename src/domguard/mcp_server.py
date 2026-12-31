@@ -54,6 +54,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "save_shots_dir": {"type": "string", "description": "Optional directory to save PNG screenshots."},
                 "interactive": {"type": "boolean", "default": False, "description": "Opt-in click probe for tabs, disclosures, and modals."},
                 "interactive_max_steps": {"type": "integer", "default": 8, "minimum": 1, "maximum": 30, "description": "Max controls clicked when interactive=true."},
+                "stress_rtl": {"type": "boolean", "default": False, "description": "Opt-in realistic Arabic/mixed-LTR text stress pass (in-memory only, restored afterward)."},
                 "strict": {"type": "boolean", "default": False},
             },
             "required": ["target"],
@@ -162,6 +163,7 @@ def _call_tool(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         entry_paths = _parse_str_list(args.get("entry_paths"), "entry_paths")
         shots = _parse_opt_str(args.get("save_shots_dir"), "save_shots_dir")
         interactive = _parse_bool(args.get("interactive"), "interactive", default=False)
+        stress_rtl = _parse_bool(args.get("stress_rtl"), "stress_rtl", default=False)
         interactive_max_steps = _parse_int(
             args.get("interactive_max_steps"),
             "interactive_max_steps",
@@ -188,6 +190,7 @@ def _call_tool(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 required_literals=req_lits,
                 interactive=interactive,
                 interactive_max_steps=interactive_max_steps,
+                stress_rtl=stress_rtl,
             )
         else:
             if entry_paths:
@@ -203,6 +206,7 @@ def _call_tool(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 required_literals=req_lits,
                 interactive=interactive,
                 interactive_max_steps=interactive_max_steps,
+                stress_rtl=stress_rtl,
             )
         return rep.to_dict(strict=strict), False
 

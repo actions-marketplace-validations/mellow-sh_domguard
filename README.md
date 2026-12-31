@@ -15,15 +15,15 @@ This tool loads each page in Chromium at desktop, tablet, and phone viewports (`
 Requires Python 3.11 or newer.
 
 ```sh
-uv tool install git+https://github.com/mellow-sh/domguard.git@v0.2.1
+uv tool install git+https://github.com/mellow-sh/domguard.git@v0.2.2
 domguard install-browsers
 ```
 
 Or run it directly without installing globally:
 
 ```sh
-uvx --from git+https://github.com/mellow-sh/domguard.git@v0.2.1 domguard install-browsers
-uvx --from git+https://github.com/mellow-sh/domguard.git@v0.2.1 domguard check ./dist
+uvx --from git+https://github.com/mellow-sh/domguard.git@v0.2.2 domguard install-browsers
+uvx --from git+https://github.com/mellow-sh/domguard.git@v0.2.2 domguard check ./dist
 ```
 
 To work on this repo locally:
@@ -61,6 +61,9 @@ domguard check ./dist --offline
 # Opt-in click probe for tabs, disclosures, and modals (off by default)
 domguard check ./dist --interactive --interactive-max-steps 8
 
+# Opt-in realistic Arabic and mixed-LTR text stress pass (in-memory only, restored afterward)
+domguard check ./dist --stress-rtl
+
 # Live HTTP or HTTPS URL (external assets load normally unless --offline is set)
 domguard check https://example.com --viewports 1440x900,390x844
 
@@ -90,6 +93,8 @@ domguard diff docs/old.md docs/new.md --require "SLA-24h"
 | `RTL_GLYPH_CLIPPED` | error | RTL/BiDi text clips vertically (runs only when `dir="rtl"` or Arabic/Hebrew text is present). |
 | `RTL_BIDI_OVERFLOW` | error | Mixed RTL/LTR token overflows horizontally without a scroll wrapper. |
 | `RTL_DIRECTIONAL_MISALIGN` | warn | Explicit RTL block sets `text-align: left` or RTL nav shows an unflipped right chevron. |
+| `RTL_BIDI_UNISOLATED` | error | Unisolated LTR phone, price, order ID, URL/email, or multi-word Latin product name inside effective `dir="rtl"` without `<bdi>`, `dir="ltr"`/`auto`, or explicit `unicode-bidi` isolation. |
+| `STRESS_RTL` | error / warn | Opt-in `--stress-rtl`: overflow, clip, overlap, or truncation introduced only when visible RTL slots receive long mixed Arabic/LTR text. |
 | `INTERACTIVE_MODAL_OCCLUSION_TRAP` | error | Opt-in `--interactive`: open dialog/modal center or close control is covered by another element. |
 | `INTERACTIVE_BROKEN_REQUEST` | error | Opt-in `--interactive`: HTTP `>= 400` response during load or after clicking a control. |
 | `BLOCKED_REDIRECT` | error | Server returned a disallowed `3xx` hop (cross-origin when external requests are off, non-`http(s)` scheme, userinfo URL, or private/loopback/metadata IP from a public origin). |
@@ -98,6 +103,15 @@ domguard diff docs/old.md docs/new.md --require "SLA-24h"
 | `PAGE_RUNTIME_ERROR` | error | Page throws an uncaught JavaScript exception during load. |
 | `UNLABELLED_CLICKABLE` | warn | Clickable `div` or `span` lacks a semantic role or accessible name. |
 | `FACT_DROPPED` | error | A code block, inline code span, CLI flag, URL, file path, version, number, or `--require` string from `--baseline` is missing. Hidden DOM and closed `<details>`/`<dialog>` bodies are excluded before counting. |
+
+## RTL bidi isolation and `--stress-rtl`
+
+Short Arabic mock strings can pass geometry checks while hiding real production defects. `domguard` checks RTL pages in two ways:
+
+1. **Default bidi isolation rule (`RTL_BIDI_UNISOLATED`):** When a visible element sits inside effective `dir="rtl"`, `domguard` flags unisolated international phone numbers, formatted prices/currencies, order or tracking IDs, URLs/emails, and multi-word Latin product names (such as `iPhone 16 Pro Max 256GB`). Wrap mixed LTR tokens in `<bdi>`, `dir="ltr"`, `dir="auto"`, or an inline element with `unicode-bidi: isolate`. Block-level browser default `unicode-bidi: isolate` on elements like `<p>` or `<div>` does not count as isolating inline tokens inside them.
+2. **Opt-in stress pass (`--stress-rtl`, default off):** After normal checks finish, `domguard` swaps visible leaf RTL slots in memory (skipping `<input>`, `<textarea>`, `<select>`, `<script>`, `<style>`, `<code>`, `<pre>`, `[contenteditable]`, and hidden nodes) with long Arabic diacritics, mixed English product names, prices, phone/order IDs, and unbroken email/SKU strings. It re-runs geometry checks, reports only newly introduced failures as `STRESS_RTL` with before/after context, and restores the original DOM afterward. No clicks, submits, or network requests occur.
+
+To keep flexible RTL cards resilient under long mixed text, combine `<bdi>` or `dir="ltr"` on mixed tokens with `min-width: 0` on flex/grid items and `overflow-wrap: anywhere` on text containers.
 
 ## Output formats and exit codes
 
@@ -135,7 +149,7 @@ The CLI also includes a stdio JSON-RPC 2.0 server with two tools: `domguard_chec
 ## GitHub Action
 
 ```yaml
-- uses: mellow-sh/domguard@v0.2.1
+- uses: mellow-sh/domguard@v0.2.2
   with:
     target: ./dist
     viewports: 1440x900,1024x768,390x844

@@ -29,7 +29,7 @@ def _run_cli(*args: str, env_extra: dict[str, str] | None = None) -> subprocess.
 def test_cli_version_and_missing_file_fault_anatomy() -> None:
     ver = _run_cli("--version")
     assert ver.returncode == 0
-    assert ver.stdout.strip() == "domguard 0.2.1"
+    assert ver.stdout.strip() == "domguard 0.2.2"
     assert ver.stderr == ""
 
     miss = _run_cli("check", "does-not-exist-12345.html")
@@ -162,3 +162,33 @@ def test_cli_hook_install_browsers_no_allow_external_and_github_file_path(tmp_pa
     # --entry rejected on non-directory target.
     res_bad_entry = _run_cli("check", str(EXAMPLES_DIR / "baseline.html"), "--entry", "other.html")
     assert res_bad_entry.returncode == 2
+
+
+def test_cli_stress_rtl_opt_in(tmp_path: Path) -> None:
+    card = tmp_path / "rtl_short_card.html"
+    card.write_text(
+        """<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><style>
+          * { box-sizing: border-box; }
+          body { margin: 0; padding: 16px; background: #fff; color: #111; font-family: system-ui, sans-serif; }
+          .card { width: 320px; border: 1px solid #d4d4d8; border-radius: 8px; padding: 16px; }
+          .card h2 { margin: 0 0 8px; font-size: 20px; line-height: 1.4; height: 28px; overflow: hidden; }
+          .card p { margin: 0; font-size: 14px; line-height: 1.5; white-space: nowrap; }
+        </style></head><body>
+          <article class="card">
+            <h2>سماعات ممتازة</h2>
+            <p>شحن سريع</p>
+          </article>
+        </body></html>""",
+        encoding="utf-8",
+    )
+    res_off = _run_cli("check", str(card), "--viewports", "390x844", "--format", "json")
+    assert res_off.returncode == 0, res_off.stdout
+    data_off = json.loads(res_off.stdout)
+    assert data_off["ok"] is True
+    assert data_off["error_count"] == 0
+
+    res_on = _run_cli("check", str(card), "--viewports", "390x844", "--stress-rtl", "--format", "json")
+    assert res_on.returncode == 1, res_on.stdout
+    data_on = json.loads(res_on.stdout)
+    assert data_on["ok"] is False
+    assert any(f["rule"] == "STRESS_RTL" for f in data_on["findings"]), data_on["findings"]

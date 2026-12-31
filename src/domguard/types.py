@@ -42,6 +42,7 @@ class CheckOptions:
     required_literals: list[str] = field(default_factory=list)
     interactive: bool = False
     interactive_max_steps: int = 8
+    stress_rtl: bool = False
 
 
 @dataclass

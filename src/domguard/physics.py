@@ -24,6 +24,8 @@ from domguard._dom_scripts import (
     _DOM_AUDIT_JS,
     _INTERACTIVE_COLLECT_JS,
     _MODAL_OCCLUSION_JS,
+    _STRESS_RTL_APPLY_JS,
+    _STRESS_RTL_RESTORE_JS,
 )
 from domguard.facts import (
     detect_demoted_from_rendered,
@@ -49,6 +51,19 @@ _GRAD_STOP_POS_RE = re.compile(r"(?:\s+(?:[-+]?\d*\.?\d+(?:%|px|em|rem|vw|vh|deg
 _INTERACTIVE_SKIP_RE = re.compile(r"\b(delete|remove|logout|log out|sign out|reset|destroy|drop|wipe)\b", re.IGNORECASE)
 _CROSS_ORIGIN_STRIP_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+_STRESS_RTL_RULES = frozenset(
+    {
+        "HORIZONTAL_VIEWPORT_OVERFLOW",
+        "ELEMENT_HORIZONTAL_CLIP",
+        "TEXT_CLIPPED_OVERFLOW_HIDDEN",
+        "SIBLING_TEXT_OVERLAP",
+        "RTL_GLYPH_CLIPPED",
+        "RTL_BIDI_OVERFLOW",
+        "TABLE_UNSCROLLABLE_OVERFLOW",
+        "TABLE_NUMERIC_TRUNCATED",
+        "MOBILE_TAP_TARGET_OVERLAP",
+    }
+)
 
 
 class _QuietHandler(SimpleHTTPRequestHandler):
@@ -928,6 +943,24 @@ def _emit_dom_core_findings(
                     message=msg,
                 )
             )
+        for bu in rtl.get("bidiUnisolated") or []:
+            kind = str(bu.get("kind") or "token")
+            tok = str(bu.get("token") or "")
+            tag = str(bu.get("tag") or "")
+            findings.append(
+                Finding(
+                    rule="RTL_BIDI_UNISOLATED",
+                    severity="error",
+                    target=target_label,
+                    viewport=vp_lbl,
+                    selector=str(bu.get("selector") or ""),
+                    snippet=str(bu.get("text") or ""),
+                    message=(
+                        f"Unisolated LTR {kind} token {tok!r} inside RTL <{tag}>; "
+                        'wrap token in <bdi> or dir="ltr" (or CSS unicode-bidi: isolate).'
+                    ),
+                )
+            )
 
     for tr in tbl.get("numericTruncated") or []:
         findings.append(
@@ -1007,6 +1040,123 @@ def _dedup_static_debug_leaks(static_findings: list[Finding], dom_findings: list
                 continue
         out.append(f)
     return out
+
+
+def _run_stress_rtl_probe(
+    page: Any,
+    *,
+    target_label: str,
+    vp_lbl: str,
+    vw: int,
+    offline: bool,
+    aborted_external: set[str],
+    baseline_dom: dict[str, Any],
+    cloak_min_words: int,
+    demoted_tokens: list[str],
+) -> tuple[list[Finding], dict[str, Any]]:
+    baseline_geom = _emit_dom_core_findings(
+        baseline_dom,
+        target_label=target_label,
+        vp_lbl=vp_lbl,
+        vw=vw,
+        offline=offline,
+        aborted_external=aborted_external,
+        include_non_core=True,
+    )
+    base_sigs = {(f.rule, f.selector) for f in baseline_geom if f.rule in _STRESS_RTL_RULES}
+
+    try:
+        apply_res = page.evaluate(_STRESS_RTL_APPLY_JS) or {}
+    except Exception:
+        return [], {"applied": False, "slots_swapped": 0, "new_findings": 0, "restored": True}
+
+    slots = list(apply_res.get("slots") or [])
+    swapped_count = int(apply_res.get("swappedCount") or 0)
+    if swapped_count == 0:
+        try:
+            page.evaluate(_STRESS_RTL_RESTORE_JS)
+        except Exception:
+            pass
+        return [], {"applied": False, "slots_swapped": 0, "new_findings": 0, "restored": True}
+
+    slot_by_sel: dict[str, dict[str, Any]] = {}
+    for sl in slots:
+        sel = str(sl.get("selector") or "")
+        if sel and sel not in slot_by_sel:
+            slot_by_sel[sel] = sl
+
+    findings: list[Finding] = []
+    restored = False
+    try:
+        page.evaluate(
+            "() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
+        )
+        stress_dom = page.evaluate(
+            _DOM_AUDIT_JS,
+            {
+                "cloakMinWords": int(cloak_min_words),
+                "demotedTokens": list(demoted_tokens),
+                "checkMobile": vw <= 480,
+                "checkRtl": True,
+                "checkBidiIsolation": False,
+                "checkTable": True,
+                "collectRenderedText": False,
+            },
+        )
+        if isinstance(stress_dom, dict):
+            stress_lbl = f"{vp_lbl}@stress_rtl"
+            post_findings = _emit_dom_core_findings(
+                stress_dom,
+                target_label=target_label,
+                vp_lbl=stress_lbl,
+                vw=vw,
+                offline=offline,
+                aborted_external=aborted_external,
+                include_non_core=True,
+            )
+            for pf in post_findings:
+                if pf.rule not in _STRESS_RTL_RULES:
+                    continue
+                if (pf.rule, pf.selector) in base_sigs:
+                    continue
+                base_sigs.add((pf.rule, pf.selector))
+                slot = slot_by_sel.get(pf.selector)
+                if slot is None and " <> " in pf.selector:
+                    for part in pf.selector.split(" <> "):
+                        if part in slot_by_sel:
+                            slot = slot_by_sel[part]
+                            break
+                msg = f"[stress_rtl:{pf.rule}] {pf.message}"
+                if slot is not None:
+                    msg += f" (before={str(slot.get('before') or '')!r} -> after={str(slot.get('after') or '')!r})"
+                findings.append(
+                    Finding(
+                        rule="STRESS_RTL",
+                        severity=pf.severity,
+                        target=target_label,
+                        viewport=stress_lbl,
+                        selector=pf.selector,
+                        snippet=pf.snippet,
+                        value=pf.value,
+                        threshold=pf.threshold,
+                        message=msg,
+                    )
+                )
+    except Exception:
+        pass
+    finally:
+        try:
+            page.evaluate(_STRESS_RTL_RESTORE_JS)
+            restored = True
+        except Exception:
+            restored = False
+
+    return findings, {
+        "applied": True,
+        "slots_swapped": swapped_count,
+        "new_findings": len(findings),
+        "restored": restored,
+    }
 
 
 def _run_interactive_probe(
@@ -1216,6 +1366,7 @@ def _audit_url_with_playwright(
     baseline_suffix: str = ".html",
     interactive: bool = False,
     interactive_max_steps: int = 8,
+    stress_rtl: bool = False,
     is_ephemeral_local: bool = False,
 ) -> tuple[list[Finding], dict[str, str], dict[str, Any], str, str, str]:
     findings: list[Finding] = []
@@ -1509,6 +1660,7 @@ def _audit_url_with_playwright(
 
         dom: dict[str, Any] | None = None
         interactive_meta: dict[str, Any] | None = None
+        stress_rtl_meta: dict[str, Any] | None = None
         try:
             nav_url = url
             # Pre-resolve top-level HTTP(S) redirects so Chromium navigates to final_url (fixing base URI, cookies, origin).
@@ -1630,6 +1782,19 @@ def _audit_url_with_playwright(
                         or 0.0
                     )
                     dom["mobile"]["cls"] = round(max(float(dom["mobile"].get("cls") or 0.0), cls_post), 4)
+                if stress_rtl and isinstance(dom, dict):
+                    sr_findings, stress_rtl_meta = _run_stress_rtl_probe(
+                        page,
+                        target_label=target_label,
+                        vp_lbl=vp_lbl,
+                        vw=vw,
+                        offline=offline,
+                        aborted_external=aborted_external,
+                        baseline_dom=dom,
+                        cloak_min_words=cloak_min_words,
+                        demoted_tokens=dem_list,
+                    )
+                    findings.extend(sr_findings)
                 if interactive and isinstance(dom, dict):
                     int_findings, interactive_meta = _run_interactive_probe(
                         page,
@@ -1695,6 +1860,8 @@ def _audit_url_with_playwright(
                 "overlaps": len(dom.get("overlaps") or []),
                 "cloaked": len(dom.get("cloaked") or []),
             }
+            if stress_rtl_meta is not None:
+                vp_entry["stress_rtl"] = stress_rtl_meta
             if interactive_meta is not None:
                 vp_entry["interactive"] = interactive_meta
             vp_metrics[vp_lbl] = vp_entry
@@ -1791,6 +1958,7 @@ def check_page(
     required_literals: list[str] | tuple[str, ...] = (),
     interactive: bool = False,
     interactive_max_steps: int = 8,
+    stress_rtl: bool = False,
 ) -> CheckReport:
     """Audit a single local HTML file or an explicit http(s) URL across viewports."""
     vps = list(viewports) if viewports else list(DEFAULT_VIEWPORTS)
@@ -1836,6 +2004,7 @@ def check_page(
                     baseline_suffix=baseline_suffix,
                     interactive=interactive,
                     interactive_max_steps=interactive_max_steps,
+                    stress_rtl=stress_rtl,
                     is_ephemeral_local=False,
                 )
             finally:
@@ -1924,6 +2093,7 @@ def check_page(
                     baseline_suffix=baseline_suffix,
                     interactive=interactive,
                     interactive_max_steps=interactive_max_steps,
+                    stress_rtl=stress_rtl,
                     is_ephemeral_local=False,
                 )
                 transport = "file_offline"
@@ -1947,6 +2117,7 @@ def check_page(
                         baseline_suffix=baseline_suffix,
                         interactive=interactive,
                         interactive_max_steps=interactive_max_steps,
+                        stress_rtl=stress_rtl,
                         is_ephemeral_local=True,
                     )
                 transport = "http_local"
@@ -2019,6 +2190,7 @@ def check_site(
     required_literals: list[str] | tuple[str, ...] = (),
     interactive: bool = False,
     interactive_max_steps: int = 8,
+    stress_rtl: bool = False,
 ) -> CheckReport:
     """Audit one or more HTML entry points in a local site directory over hardened loopback HTTP."""
     site_root = Path(root).resolve()
@@ -2074,6 +2246,7 @@ def check_site(
                         baseline_suffix=baseline_suffix,
                         interactive=interactive,
                         interactive_max_steps=interactive_max_steps,
+                        stress_rtl=stress_rtl,
                         is_ephemeral_local=True,
                     )
                     if baseline_raw is not None:

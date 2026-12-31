@@ -35,6 +35,7 @@ async (opts) => {
   const scrollH = document.documentElement.scrollHeight;
   const checkMobile = cfg.checkMobile !== undefined ? Boolean(cfg.checkMobile) : (vw <= 480);
   const checkRtlOpt = cfg.checkRtl !== undefined ? Boolean(cfg.checkRtl) : true;
+  const checkBidiIsolation = cfg.checkBidiIsolation !== undefined ? Boolean(cfg.checkBidiIsolation) : true;
   const checkTable = cfg.checkTable !== undefined ? Boolean(cfg.checkTable) : true;
   const collectRenderedText = Boolean(cfg.collectRenderedText);
 
@@ -929,7 +930,163 @@ async (opts) => {
   const rtlClipped = [];
   const rtlOverflows = [];
   const rtlMisaligned = [];
+  const rtlBidiUnisolated = [];
+  const rtlBidiSeen = new Set();
   let rtlNegBleed = false;
+
+  const UA_BLOCK_ISOLATE_TAGS = new Set([
+    'html', 'body', 'address', 'article', 'aside', 'blockquote', 'caption', 'center',
+    'col', 'colgroup', 'dd', 'details', 'dialog', 'dir', 'div', 'dl', 'dt',
+    'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4',
+    'h5', 'h6', 'header', 'hgroup', 'hr', 'legend', 'li', 'listing', 'main', 'menu',
+    'nav', 'ol', 'p', 'plaintext', 'pre', 'search', 'section', 'summary', 'table',
+    'tbody', 'td', 'tfoot', 'th', 'thead', 'tr', 'ul', 'xmp',
+  ]);
+  const BIDI_PHONE_PLUS_RE = /(?<![A-Za-z0-9])\+\d{1,3}(?:[\s\-().]+\d{2,5}){2,5}(?!\d)/g;
+  const BIDI_PHONE_FMT_RE = /(?<![A-Za-z0-9#\-])\b(?:\(\d{2,4}\)\s*|\d{2,4}[\s\-])\d{3,4}[\s\-]\d{3,4}(?:[\s\-]\d{2,4})?\b/g;
+  const BIDI_ORDER_PREFIX_RE = /(?<![A-Za-z0-9])(?:#[A-Za-z]{2,10}[-_][A-Za-z0-9]{2,}(?:[-_][A-Za-z0-9]{2,})*|\b(?:ORD|INV|TRK|SKU|REF|PO|AWB|TKT|CASE)-[A-Z0-9]{2,}(?:-[A-Z0-9]{2,})*\b)/g;
+  const BIDI_ORDER_HASH_RE = /(?<![A-Za-z0-9])#\d{4,}(?!\d)/g;
+  const BIDI_URL_RE = /\bhttps?:\/\/[^\s<>"'()]{4,}/gi;
+  const BIDI_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+  const BIDI_PRICE_RE = /(?:(?:US\$|CA\$|AU\$|[$€£¥])\s?\d+(?:,\d{3})*(?:\.\d{1,2})?(?![A-Za-z0-9])|(?<![A-Za-z0-9])\d+(?:,\d{3})*(?:\.\d{1,2})?\s*(?:USD|EUR|GBP|EGP|SAR|AED|KWD|QAR|BHD|OMR|JOD|CAD|AUD|CHF|JPY)\b|\b(?:USD|EUR|GBP|EGP|SAR|AED|KWD|QAR|BHD|OMR|JOD|CAD|AUD|CHF|JPY)\s*\d+(?:,\d{3})*(?:\.\d{1,2})?(?!\d))/g;
+  const BIDI_PRODUCT_RE = /\b[A-Za-z][A-Za-z0-9.+/-]*(?:\s+[A-Za-z0-9][A-Za-z0-9.+/-]*){1,6}\b/g;
+
+  const isEffectivelyBidiIsolated = (node) => {
+    let cur = node;
+    let guard = 0;
+    while (cur && cur.nodeType === 1 && guard < 40) {
+      const cTag = (cur.tagName || '').toLowerCase();
+      if (cTag === 'html' || cTag === 'body') break;
+      if (cTag === 'bdi') return true;
+      const dirAttr = String(cur.getAttribute('dir') || '').trim().toLowerCase();
+      if (dirAttr === 'ltr' || dirAttr === 'auto') return true;
+      const ccs = getComputedStyle(cur);
+      if ((ccs.direction || '').toLowerCase() === 'ltr') return true;
+      const ub = (ccs.unicodeBidi || '').toLowerCase();
+      if (ub === 'isolate-override' || ub === 'plaintext' || ub === 'embed') return true;
+      if (ub === 'isolate' && !UA_BLOCK_ISOLATE_TAGS.has(cTag)) return true;
+      if (dirAttr === 'rtl') break;
+      cur = parentOf(cur);
+      guard++;
+    }
+    return false;
+  };
+
+  const hasRtlContextInBlock = (node, chunk) => {
+    if (RTL_SCRIPT_RE.test(chunk)) return true;
+    const csNode = getComputedStyle(node);
+    if (!String(csNode.display || '').startsWith('inline')) return false;
+    let blk = parentOf(node);
+    let guard = 0;
+    while (blk && blk.nodeType === 1 && guard < 20) {
+      const bTag = (blk.tagName || '').toLowerCase();
+      if (bTag === 'body' || bTag === 'html') return false;
+      const bcs = getComputedStyle(blk);
+      if (!String(bcs.display || '').startsWith('inline')) break;
+      blk = parentOf(blk);
+      guard++;
+    }
+    if (!blk || blk.nodeType !== 1) return false;
+    const hasInlineRtl = (cur, depth) => {
+      if (depth > 8) return false;
+      for (const ch of cur.childNodes) {
+        if (ch.nodeType === 3) {
+          if (RTL_SCRIPT_RE.test(ch.nodeValue || '')) return true;
+        } else if (ch.nodeType === 1) {
+          const chTag = (ch.tagName || '').toLowerCase();
+          if (SKIP_TAGS.has(chTag) || chTag === 'bdi') continue;
+          const chDir = String(ch.getAttribute('dir') || '').trim().toLowerCase();
+          if (chDir === 'ltr' || chDir === 'auto') continue;
+          const chCs = getComputedStyle(ch);
+          if (!String(chCs.display || '').startsWith('inline')) continue;
+          if (hasInlineRtl(ch, depth + 1)) return true;
+        }
+      }
+      return false;
+    };
+    return hasInlineRtl(blk, 0);
+  };
+
+  const isTokenUnicodeIsolated = (text, matchIdx) => {
+    let depth = 0;
+    for (let i = 0; i < matchIdx; i++) {
+      const ch = text[i];
+      if (ch === '\u2066' || ch === '\u2068' || ch === '\u202A') depth += 1;
+      else if (ch === '\u2069' || ch === '\u202C') depth = Math.max(0, depth - 1);
+    }
+    return depth > 0;
+  };
+
+  const detectBidiUnisolated = (node, nodeTag, chunk) => {
+    if (rtlBidiUnisolated.length >= 15) return;
+    const hasRtlCtx = hasRtlContextInBlock(node, chunk);
+    const sel = cssSelector(node);
+    const occupied = [];
+    const pushHit = (kind, tok, start, end, checkOverlap = false) => {
+      if (rtlBidiUnisolated.length >= 15) return;
+      if (isTokenUnicodeIsolated(chunk, start)) return;
+      if (checkOverlap && occupied.some(([s, e]) => start < e && end > s)) return;
+      occupied.push([start, end]);
+      const key = `${kind}|${tok}|${sel}`;
+      if (rtlBidiSeen.has(key)) return;
+      rtlBidiSeen.add(key);
+      rtlBidiUnisolated.push({
+        kind,
+        token: tok,
+        tag: nodeTag,
+        selector: sel,
+        text: chunk.slice(0, 80),
+      });
+    };
+
+    BIDI_PHONE_PLUS_RE.lastIndex = 0;
+    let bm;
+    while ((bm = BIDI_PHONE_PLUS_RE.exec(chunk)) !== null) {
+      pushHit('phone', bm[0], bm.index, bm.index + bm[0].length);
+    }
+    BIDI_PHONE_FMT_RE.lastIndex = 0;
+    while ((bm = BIDI_PHONE_FMT_RE.exec(chunk)) !== null) {
+      const digits = bm[0].replace(/\D/g, '');
+      if (digits.length >= 9) {
+        pushHit('phone', bm[0], bm.index, bm.index + bm[0].length, true);
+      }
+    }
+    BIDI_ORDER_PREFIX_RE.lastIndex = 0;
+    while ((bm = BIDI_ORDER_PREFIX_RE.exec(chunk)) !== null) {
+      pushHit('order_id', bm[0], bm.index, bm.index + bm[0].length, true);
+    }
+    if (hasRtlCtx) {
+      BIDI_ORDER_HASH_RE.lastIndex = 0;
+      while ((bm = BIDI_ORDER_HASH_RE.exec(chunk)) !== null) {
+        pushHit('order_id', bm[0], bm.index, bm.index + bm[0].length, true);
+      }
+    }
+    BIDI_URL_RE.lastIndex = 0;
+    while ((bm = BIDI_URL_RE.exec(chunk)) !== null) {
+      pushHit('url_or_email', bm[0], bm.index, bm.index + bm[0].length, true);
+    }
+    BIDI_EMAIL_RE.lastIndex = 0;
+    while ((bm = BIDI_EMAIL_RE.exec(chunk)) !== null) {
+      pushHit('url_or_email', bm[0], bm.index, bm.index + bm[0].length, true);
+    }
+    if (hasRtlCtx) {
+      BIDI_PRICE_RE.lastIndex = 0;
+      while ((bm = BIDI_PRICE_RE.exec(chunk)) !== null) {
+        pushHit('price', bm[0], bm.index, bm.index + bm[0].length, true);
+      }
+      BIDI_PRODUCT_RE.lastIndex = 0;
+      while ((bm = BIDI_PRODUCT_RE.exec(chunk)) !== null) {
+        const tok = bm[0].trim();
+        const words = tok.split(/\s+/).filter(Boolean);
+        if (words.length < 2) continue;
+        if (!words.some((w) => /[A-Za-z]{2,}/.test(w))) continue;
+        const hasDigit = words.some((w) => /[0-9]/.test(w));
+        const hasModelHyphen = words.some((w) => /[A-Za-z]-[A-Za-z0-9]/.test(w));
+        if (words.length < 3 && !hasDigit && !hasModelHyphen) continue;
+        pushHit('product_name', tok, bm.index, bm.index + bm[0].length, true);
+      }
+    }
+  };
 
   const tableDebugLeaks = [];
   const tableIeeeLeaks = [];
@@ -1286,6 +1443,20 @@ async (opts) => {
             selector: cssSelector(el),
             text: dTxt.slice(0, 40),
           });
+        }
+      }
+      if (
+        checkBidiIsolation &&
+        isRtlEl &&
+        rtlBidiUnisolated.length < 15 &&
+        !closestAny(el, 'code, pre, kbd, samp, input, textarea, select, option') &&
+        !isEffectivelyBidiIsolated(el) &&
+        isVisiblyRendered(el)
+      ) {
+        for (const n of el.childNodes) {
+          if (n.nodeType !== 3) continue;
+          const chunk = (n.nodeValue || '').trim();
+          if (chunk) detectBidiUnisolated(el, tag, chunk);
         }
       }
     }
@@ -1770,6 +1941,7 @@ async (opts) => {
       clipped: rtlClipped,
       overflows: rtlOverflows,
       misaligned: rtlMisaligned,
+      bidiUnisolated: rtlBidiUnisolated,
     } : null,
     table: checkTable ? {
       debugLeaks: tableDebugLeaks,
@@ -2032,5 +2204,277 @@ _MODAL_OCCLUSION_JS = r"""
     }
   }
   return { visibleIds, traps };
+}
+"""
+
+_STRESS_RTL_APPLY_JS = r"""
+() => {
+  const SKIP_SUBTREE_TAGS = new Set([
+    'input', 'textarea', 'select', 'option', 'optgroup', 'script', 'style',
+    'code', 'pre', 'kbd', 'samp', 'svg', 'noscript', 'template', 'iframe',
+    'canvas', 'video', 'audio', 'math', 'head', 'defs',
+  ]);
+  const RTL_SCRIPT_RE = /[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F]/;
+  const PURE_NUM_RE = /^[\d\u0660-\u0669.,٫٬%٪\s]+$/;
+  const HAS_ALNUM_RE = /[\p{L}\p{N}]/u;
+  const PRICE_HINT_RE = /price|amount|cost|total|fee|currency|salary/i;
+  const PRICE_TEXT_RE = /(?:[$€£¥]|EGP|USD|EUR|GBP|SAR|AED|ج\.م|جنيه)/i;
+  const EMAIL_HINT_RE = /email|mail|sku|slug|url|handle/i;
+  const PHONE_HINT_RE = /phone|tel|order|track|support|contact|ref/i;
+  const BADGE_HINT_RE = /badge|tag|chip|pill|status/i;
+
+  const FIXTURE_HEADING = 'سَمَّاعَات لَاسِلْكِيَّة احترافية iPhone 16 Pro Max 256GB إصدار محدود للشركات والمكاتب';
+  const FIXTURE_PRICE = 'السعر الإجمالي: 1,249.50 EGP ($24.99) شامل الضريبة';
+  const FIXTURE_PRICE_CELL = '1,249.50 EGP ($24.99)';
+  const FIXTURE_EMAIL = 'support.enterprise.orders@mellow-example.invalid';
+  const FIXTURE_PHONE_ORDER = 'للدعم: +20 100 123 4567 | طلب #ORD-2026-00942';
+  const FIXTURE_CONTROL = 'تأكيد طلب #ORD-2026-00942';
+  const FIXTURE_BADGE = 'إصدار محدود Pro Max 256GB';
+  const FIXTURE_TABLE_CELL = 'باقة الشركات iPhone 16 Pro Max 256GB';
+  const FIXTURE_BODY_CYCLE = [
+    'للدَّعْمِ: +20 100 123 4567 | طَلَب #ORD-2026-00942 | support.enterprise.orders@mellow-example.invalid',
+    'أُفُقٌ وَإِشْرَاقَةٌ: تَجْرِبَةُ التَّشْكِيلِ العَرَبِيِّ الكَامِلِ لِقِيَاسِ ارْتِفَاعِ الأَسْطُرِ وَمَنْعِ قَصِّ الحُرُوفِ العُلْيَا وَالسُّفْلَى',
+    'السعر الإجمالي: 1,249.50 EGP ($24.99) شامل الضريبة',
+  ];
+
+  const parentOf = (el) => {
+    if (!el) return null;
+    if (el.parentElement) return el.parentElement;
+    const root = el.getRootNode ? el.getRootNode() : null;
+    return (root && root.host) ? root.host : null;
+  };
+
+  const closestAny = (el, selector) => {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      try {
+        if (cur.matches(selector)) return cur;
+      } catch (_e) {}
+      cur = parentOf(cur);
+    }
+    return null;
+  };
+
+  const localSelector = (el) => {
+    if (!el || el.nodeType !== 1) return '';
+    if (el.id) return `#${el.id}`;
+    const parts = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1 && parts.length < 4) {
+      const tag = cur.tagName.toLowerCase();
+      if (tag === 'html' || tag === 'body') { parts.unshift(tag); break; }
+      if (cur.id) { parts.unshift(`#${cur.id}`); break; }
+      let seg = tag;
+      const clsList = (cur.className && typeof cur.className === 'string')
+        ? cur.className.trim().split(/\s+/).filter(Boolean).slice(0, 2)
+        : [];
+      if (clsList.length > 0) seg += '.' + clsList.join('.');
+      const parent = cur.parentElement;
+      if (parent) {
+        const sameTag = Array.from(parent.children).filter((c) => c.tagName === cur.tagName);
+        if (sameTag.length > 1) seg += `:nth-of-type(${sameTag.indexOf(cur) + 1})`;
+      }
+      parts.unshift(seg);
+      if (!parent) break;
+      cur = parent;
+    }
+    return parts.join(' > ');
+  };
+
+  const cssSelector = (el) => {
+    const chains = [];
+    let cur = el;
+    let guard = 0;
+    while (cur && cur.nodeType === 1 && guard < 6) {
+      chains.unshift(localSelector(cur));
+      const root = cur.getRootNode ? cur.getRootNode() : null;
+      cur = (root && root.host) ? root.host : null;
+      guard++;
+    }
+    return chains.join(' >>> ');
+  };
+
+  const isSkippedSubtree = (el) => {
+    let cur = el;
+    let guard = 0;
+    while (cur && cur.nodeType === 1 && guard < 60) {
+      const t = (cur.tagName || '').toLowerCase();
+      if (SKIP_SUBTREE_TAGS.has(t)) return true;
+      if (typeof SVGElement !== 'undefined' && cur instanceof SVGElement) return true;
+      if (cur.isContentEditable) return true;
+      if (cur.hasAttribute('contenteditable') && String(cur.getAttribute('contenteditable')).toLowerCase() !== 'false') return true;
+      if ((t === 'details' || t === 'dialog') && !cur.hasAttribute('open')) return true;
+      if (cur.hasAttribute('hidden') || cur.hasAttribute('inert')) return true;
+      if (String(cur.getAttribute('aria-hidden') || '').trim().toLowerCase() === 'true') return true;
+      const cls = (cur.className && typeof cur.className === 'string') ? cur.className : '';
+      if (/\bsr-only\b|\bvisually-hidden\b|\bscreen-reader-text\b/.test(cls)) return true;
+      cur = parentOf(cur);
+      guard++;
+    }
+    return false;
+  };
+
+  const isVisiblyShown = (el) => {
+    let op = 1.0;
+    let cur = el;
+    let guard = 0;
+    while (cur && cur.nodeType === 1 && guard < 60) {
+      const cs = getComputedStyle(cur);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
+      const v = parseFloat(cs.opacity);
+      if (Number.isFinite(v)) op *= v;
+      cur = parentOf(cur);
+      guard++;
+    }
+    if (op < 0.05) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+
+  const inRtlSubtree = (el, origText) => {
+    const cs = getComputedStyle(el);
+    if ((cs.direction || '').toLowerCase() === 'rtl') return true;
+    if (RTL_SCRIPT_RE.test(origText)) return true;
+    const tag = (el.tagName || '').toLowerCase();
+    const dirAttr = String(el.getAttribute('dir') || '').trim().toLowerCase();
+    if (tag === 'bdi' || dirAttr === 'ltr' || dirAttr === 'auto') {
+      let anc = parentOf(el);
+      let guard = 0;
+      while (anc && anc.nodeType === 1 && guard < 20) {
+        const acs = getComputedStyle(anc);
+        if ((acs.direction || '').toLowerCase() === 'rtl') return true;
+        if (!String(acs.display || '').startsWith('inline')) break;
+        anc = parentOf(anc);
+        guard++;
+      }
+    }
+    return false;
+  };
+
+  const isLeafElement = (el) => {
+    for (const ch of el.children) {
+      const ct = (ch.tagName || '').toLowerCase();
+      if (ct !== 'br') return false;
+    }
+    return true;
+  };
+
+  const pickIsolatedLtrValue = (hint, orig) => {
+    if (PHONE_HINT_RE.test(hint) || /\+\d/.test(orig)) return '+20 100 123 4567';
+    if (PRICE_HINT_RE.test(hint) || PRICE_TEXT_RE.test(orig)) return '1,249.50 EGP ($24.99)';
+    if (EMAIL_HINT_RE.test(hint) || /@/.test(orig)) return FIXTURE_EMAIL;
+    if (/#/.test(orig) || /\b(?:ORD|INV|TRK|SKU|REF)-/i.test(orig)) return '#ORD-2026-00942';
+    return 'iPhone 16 Pro Max 256GB';
+  };
+
+  const all = [];
+  const collectAll = (root) => {
+    const children = root.children;
+    if (!children) return;
+    for (const el of children) {
+      if (!el || el.nodeType !== 1) continue;
+      if (typeof SVGElement !== 'undefined' && el instanceof SVGElement) continue;
+      const t = (el.tagName || '').toLowerCase();
+      if (SKIP_SUBTREE_TAGS.has(t)) continue;
+      all.push(el);
+      if (el.shadowRoot) collectAll(el.shadowRoot);
+      collectAll(el);
+    }
+  };
+  if (document.body) collectAll(document.body);
+
+  const backup = [];
+  const slots = [];
+  let bodyIdx = 0;
+
+  for (const el of all) {
+    if (backup.length >= 120) break;
+    if (!isLeafElement(el)) continue;
+    if (isSkippedSubtree(el)) continue;
+    if (!isVisiblyShown(el)) continue;
+
+    let targetNode = null;
+    let maxLen = 0;
+    for (const n of el.childNodes) {
+      if (n.nodeType !== 3) continue;
+      const txt = (n.nodeValue || '').trim();
+      if (txt.length > maxLen) {
+        maxLen = txt.length;
+        targetNode = n;
+      }
+    }
+    if (!targetNode) continue;
+    const rawVal = targetNode.nodeValue || '';
+    const orig = rawVal.trim();
+    if (!orig || !HAS_ALNUM_RE.test(orig) || PURE_NUM_RE.test(orig)) continue;
+    if (!inRtlSubtree(el, orig)) continue;
+
+    const tag = (el.tagName || '').toLowerCase();
+    const cls = (el.className && typeof el.className === 'string') ? el.className : '';
+    const hint = `${el.id || ''} ${cls}`;
+    const dirAttr = String(el.getAttribute('dir') || '').trim().toLowerCase();
+    const roleAttr = String(el.getAttribute('role') || '').trim().toLowerCase();
+    const inTableCell = Boolean(closestAny(el, 'td, th'));
+
+    let role = 'body';
+    let replacement = '';
+    if (tag === 'bdi' || dirAttr === 'ltr') {
+      role = 'isolated_ltr';
+      replacement = pickIsolatedLtrValue(hint, orig);
+    } else if (/^h[1-4]$/.test(tag) || roleAttr === 'heading') {
+      role = 'heading';
+      replacement = FIXTURE_HEADING;
+    } else if (PRICE_HINT_RE.test(hint) || PRICE_TEXT_RE.test(orig)) {
+      role = 'price';
+      replacement = inTableCell ? FIXTURE_PRICE_CELL : FIXTURE_PRICE;
+    } else if (EMAIL_HINT_RE.test(hint) || /@/.test(orig)) {
+      role = 'email';
+      replacement = FIXTURE_EMAIL;
+    } else if (PHONE_HINT_RE.test(hint) || orig.includes('+') || orig.includes('#')) {
+      role = 'phone_order';
+      replacement = FIXTURE_PHONE_ORDER;
+    } else if (closestAny(el, 'button, a, [role="button"], [role="tab"], summary')) {
+      role = 'control';
+      replacement = FIXTURE_CONTROL;
+    } else if (BADGE_HINT_RE.test(hint)) {
+      role = 'badge';
+      replacement = FIXTURE_BADGE;
+    } else if (inTableCell) {
+      role = 'table_cell';
+      replacement = FIXTURE_TABLE_CELL;
+    } else {
+      role = 'body';
+      replacement = FIXTURE_BODY_CYCLE[bodyIdx % FIXTURE_BODY_CYCLE.length];
+      bodyIdx += 1;
+    }
+
+    backup.push({ node: targetNode, original: rawVal });
+    targetNode.nodeValue = replacement;
+    slots.push({
+      selector: cssSelector(el),
+      role,
+      before: orig.slice(0, 60),
+      after: replacement.slice(0, 60),
+    });
+  }
+
+  window.__domguardStressRtlBackup = backup;
+  return { applied: backup.length > 0, swappedCount: backup.length, slots };
+}
+"""
+
+_STRESS_RTL_RESTORE_JS = r"""
+() => {
+  const backup = Array.isArray(window.__domguardStressRtlBackup) ? window.__domguardStressRtlBackup : [];
+  let restoredCount = 0;
+  for (let i = backup.length - 1; i >= 0; i--) {
+    const entry = backup[i];
+    if (entry && entry.node) {
+      entry.node.nodeValue = entry.original;
+      restoredCount += 1;
+    }
+  }
+  delete window.__domguardStressRtlBackup;
+  return { restoredCount };
 }
 """

@@ -1,5 +1,5 @@
 name: "domguard"
-description: "Check rendered HTML layout physics, anti-cloaking, composited WCAG contrast, broken images, and factual preservation with headless Chromium."
+description: "Check rendered HTML layout, RTL/bidi, anti-cloaking, WCAG contrast, and factual preservation with headless Chromium."
 author: "mellow-sh"
 
 branding:
@@ -39,6 +39,10 @@ inputs:
     description: "Run opt-in click probe for tabs, disclosures, and modals."
     required: false
     default: "false"
+  stress-rtl:
+    description: "Run opt-in in-memory Arabic and mixed-LTR text stress pass (restored afterward)."
+    required: false
+    default: "false"
   save-shots:
     description: "Optional directory to save viewport PNG screenshots (uploaded on failure when set)."
     required: false
@@ -48,9 +52,9 @@ inputs:
     required: false
     default: "3.12"
   version:
-    description: "domguard package version or git ref to install (e.g. v0.2.1, main)."
+    description: "domguard package version or git ref to install (e.g. v0.2.2, main)."
     required: false
-    default: "v0.2.1"
+    default: "v0.2.2"
 
 runs:
   using: "composite"
@@ -115,6 +119,7 @@ runs:
         DG_ALLOW_EXTERNAL: ${{ inputs.allow-external }}
         DG_STRICT: ${{ inputs.strict }}
         DG_INTERACTIVE: ${{ inputs.interactive }}
+        DG_STRESS_RTL: ${{ inputs.stress-rtl }}
         DG_SAVE_SHOTS: ${{ inputs.save-shots }}
       run: |
         set -euo pipefail
@@ -145,6 +150,9 @@ runs:
         fi
         if [ "${DG_INTERACTIVE}" = "true" ]; then
           ARGS+=(--interactive)
+        fi
+        if [ "${DG_STRESS_RTL}" = "true" ]; then
+          ARGS+=(--stress-rtl)
         fi
         if [ -n "${DG_SAVE_SHOTS}" ]; then
           ARGS+=(--save-shots "${DG_SAVE_SHOTS}")

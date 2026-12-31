@@ -196,6 +196,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--cloak-min-words", type=int, default=40, help="Word threshold for hidden display:none cloaking (default: 40).")
     p_check.add_argument("--interactive", action="store_true", help="Opt-in click probe for tabs/dialogs/controls to catch modal traps and post-click defects.")
     p_check.add_argument("--interactive-max-steps", type=int, default=8, help="Max controls clicked when --interactive is set (default: 8, clamped 1..30).")
+    p_check.add_argument("--stress-rtl", action="store_true", help="Opt-in realistic Arabic/mixed-LTR text stress pass (in-memory only, restored afterward).")
     p_check.add_argument("--save-shots", default=None, help="Directory to save viewport PNG screenshots.")
     p_check.add_argument("--format", choices=["text", "json", "github"], default="text", help="Output format (default: text).")
     p_check.add_argument("--strict", action="store_true", help="Fail with exit code 1 on warnings too.")
@@ -286,6 +287,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 required_literals=args.require,
                 interactive=bool(args.interactive),
                 interactive_max_steps=interactive_steps,
+                stress_rtl=bool(args.stress_rtl),
             )
         else:
             if args.entry:
@@ -301,6 +303,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 required_literals=args.require,
                 interactive=bool(args.interactive),
                 interactive_max_steps=interactive_steps,
+                stress_rtl=bool(args.stress_rtl),
             )
     except (FileNotFoundError, NotADirectoryError) as exc:
         _emit_error("FILE_NOT_FOUND", str(exc), target, "Verify the file or directory path exists and check any --entry or --baseline flags.")

@@ -132,6 +132,7 @@ def test_mcp_strict_bool_and_int_validation() -> None:
     for bad_args in (
         {"target": "index.html", "allow_external": "false"},
         {"target": "index.html", "interactive": "false"},
+        {"target": "index.html", "stress_rtl": "false"},
         {"target": "index.html", "offline": 1},
         {"target": "index.html", "cloak_min_words": -1},
         {"target": "index.html", "viewports": [[True, 900]]},
