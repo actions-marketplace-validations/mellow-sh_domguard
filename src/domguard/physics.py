@@ -27,6 +27,16 @@ from domguard._dom_scripts import (
     _STRESS_RTL_APPLY_JS,
     _STRESS_RTL_RESTORE_JS,
 )
+from domguard._v03_scripts import _V03_ZERO_GOLDEN_JS
+from domguard.v03_checks import (
+    DEFAULT_CANVAS_LIGHT_RGB,
+    emit_load_asset_errors,
+    emit_v03_zero_golden_findings,
+    resolve_canvas_default_bg,
+    run_agent_stability_probe,
+    run_diff_rtl_probe,
+    run_safe_interactions_probe,
+)
 from domguard.facts import (
     detect_demoted_from_rendered,
     diff_facts,
@@ -519,12 +529,14 @@ def _composite_bg_srgb(bg_layers: list[Any]) -> tuple[float, float, float]:
 def _eval_contrast_candidates(
     fg_rgba: tuple[float, float, float, float],
     bg_layers: list[Any],
+    *,
+    default_bg: tuple[float, float, float] = DEFAULT_CANVAS_LIGHT_RGB,
 ) -> list[tuple[tuple[float, float, float], tuple[float, float, float]]] | None:
     """Compute CSS-Compositing-faithful (fg_rgb, bg_rgb) pairs across multi-layer gradients and group opacity."""
     layers = _normalize_bg_layers(bg_layers)
     # Track (un-faded group_bg, behind_bg, opacity) per layer so fg alpha blends onto un-faded group surface first.
     states: list[tuple[tuple[float, float, float], list[tuple[float, float, float, tuple[float, float, float]]]]] = [
-        ((1.0, 1.0, 1.0), [])
+        (default_bg, [])
     ]
     for layer in reversed(layers):
         op = max(0.0, min(1.0, layer["opacity"]))
@@ -619,7 +631,13 @@ def _check_low_alpha_candidates(candidates: list[dict[str, Any]], target: str, v
     return findings
 
 
-def _check_contrast_pairs(pairs: list[dict[str, Any]], target: str, vp_lbl: str) -> list[Finding]:
+def _check_contrast_pairs(
+    pairs: list[dict[str, Any]],
+    target: str,
+    vp_lbl: str,
+    *,
+    default_bg: tuple[float, float, float] = DEFAULT_CANVAS_LIGHT_RGB,
+) -> list[Finding]:
     findings: list[Finding] = []
     seen_keys: set[tuple[str, str]] = set()
     wcag_count = 0
@@ -637,7 +655,7 @@ def _check_contrast_pairs(pairs: list[dict[str, Any]], target: str, vp_lbl: str)
             continue
         if wcag_count >= 12:
             continue
-        cand_pairs = _eval_contrast_candidates(fg_rgba, list(p.get("bgLayers") or []))
+        cand_pairs = _eval_contrast_candidates(fg_rgba, list(p.get("bgLayers") or []), default_bg=default_bg)
         if cand_pairs is None:
             continue
         worst_ratio = float("inf")
@@ -1367,6 +1385,11 @@ def _audit_url_with_playwright(
     interactive: bool = False,
     interactive_max_steps: int = 8,
     stress_rtl: bool = False,
+    diff_rtl: bool = False,
+    check_agent_stability: bool = False,
+    settle_ms: int = 1500,
+    check_interactions: bool = False,
+    check_dark: bool = False,
     is_ephemeral_local: bool = False,
 ) -> tuple[list[Finding], dict[str, str], dict[str, Any], str, str, str]:
     findings: list[Finding] = []
@@ -1395,6 +1418,7 @@ def _audit_url_with_playwright(
         page_errors: list[str] = []
         top_nav_blocked = False
         prefetched_top: list[Any] | None = None
+        interaction_wall = [False]
 
         ctx = browser.new_context(
             viewport={"width": vw, "height": vh},
@@ -1512,6 +1536,29 @@ def _audit_url_with_playwright(
                     except Exception:
                         pass
                 return
+
+            if interaction_wall[0]:
+                method_up = (req.method or "GET").upper()
+                if method_up != "GET":
+                    try:
+                        route.abort()
+                    except Exception:
+                        pass
+                    return
+                if req.is_navigation_request() and req.frame == page.main_frame:
+                    cur_page_url = page.url or url
+                    if _norm_url_for_match(r_url) != _norm_url_for_match(cur_page_url):
+                        try:
+                            route.abort()
+                        except Exception:
+                            pass
+                        return
+                if allowed_origin is not None and low_url.startswith(("http://", "https://")) and not _is_same_origin(r_url, allowed_origin):
+                    try:
+                        route.abort()
+                    except Exception:
+                        pass
+                    return
 
             if deny_all_non_file:
                 if low_url.startswith(("data:", "blob:")):
@@ -1659,8 +1706,14 @@ def _audit_url_with_playwright(
         page.on("pageerror", lambda err: page_errors.append(str(err)))
 
         dom: dict[str, Any] | None = None
+        v03_zero: dict[str, Any] | None = None
+        load_failed_snapshot: list[tuple[int, str]] = []
         interactive_meta: dict[str, Any] | None = None
         stress_rtl_meta: dict[str, Any] | None = None
+        diff_rtl_meta: dict[str, Any] | None = None
+        stability_meta: dict[str, Any] | None = None
+        safe_interactions_meta: dict[str, Any] | None = None
+        light_canvas_rgb = DEFAULT_CANVAS_LIGHT_RGB
         try:
             nav_url = url
             # Pre-resolve top-level HTTP(S) redirects so Chromium navigates to final_url (fixing base URI, cookies, origin).
@@ -1728,6 +1781,15 @@ def _audit_url_with_playwright(
                         "collectRenderedText": want_rendered,
                     },
                 )
+                try:
+                    v03_zero = page.evaluate(_V03_ZERO_GOLDEN_JS, {"checkRtl": True}) or {}
+                except Exception:
+                    v03_zero = {}
+                light_canvas_rgb = resolve_canvas_default_bg(
+                    str((v03_zero or {}).get("canvasColorScheme") or ""),
+                    prefer_dark=False,
+                )
+                load_failed_snapshot = list(failed_responses)
                 if isinstance(dom, dict):
                     vp_vis = str(dom.get("renderedVisibleText") or "")
                     vp_col = str(dom.get("renderedCollapsedText") or "")
@@ -1782,6 +1844,13 @@ def _audit_url_with_playwright(
                         or 0.0
                     )
                     dom["mobile"]["cls"] = round(max(float(dom["mobile"].get("cls") or 0.0), cls_post), 4)
+                if diff_rtl and isinstance(dom, dict):
+                    dr_findings, diff_rtl_meta = run_diff_rtl_probe(
+                        page,
+                        target_label=target_label,
+                        vp_lbl=vp_lbl,
+                    )
+                    findings.extend(dr_findings)
                 if stress_rtl and isinstance(dom, dict):
                     sr_findings, stress_rtl_meta = _run_stress_rtl_probe(
                         page,
@@ -1795,6 +1864,33 @@ def _audit_url_with_playwright(
                         demoted_tokens=dem_list,
                     )
                     findings.extend(sr_findings)
+                if check_agent_stability and isinstance(dom, dict):
+                    stab_findings, stability_meta = run_agent_stability_probe(
+                        page,
+                        target_label=target_label,
+                        vp_lbl=vp_lbl,
+                        settle_ms=settle_ms,
+                    )
+                    findings.extend(stab_findings)
+                if check_interactions and isinstance(dom, dict):
+                    safe_int_findings, safe_interactions_meta = run_safe_interactions_probe(
+                        page,
+                        target_label=target_label,
+                        vp_lbl=vp_lbl,
+                        vw=vw,
+                        offline=offline,
+                        aborted_external=aborted_external,
+                        baseline_dom=dom,
+                        interaction_wall=interaction_wall,
+                        max_steps=min(12, max(1, int(interactive_max_steps))),
+                        cloak_min_words=cloak_min_words,
+                        demoted_tokens=dem_list,
+                        emit_dom_core_fn=_emit_dom_core_findings,
+                        check_contrast_fn=_check_contrast_pairs,
+                        check_low_alpha_fn=_check_low_alpha_candidates,
+                        default_canvas_rgb=light_canvas_rgb,
+                    )
+                    findings.extend(safe_int_findings)
                 if interactive and isinstance(dom, dict):
                     int_findings, interactive_meta = _run_interactive_probe(
                         page,
@@ -1862,6 +1958,12 @@ def _audit_url_with_playwright(
             }
             if stress_rtl_meta is not None:
                 vp_entry["stress_rtl"] = stress_rtl_meta
+            if diff_rtl_meta is not None:
+                vp_entry["diff_rtl"] = diff_rtl_meta
+            if stability_meta is not None:
+                vp_entry["agent_stability"] = stability_meta
+            if safe_interactions_meta is not None:
+                vp_entry["check_interactions"] = safe_interactions_meta
             if interactive_meta is not None:
                 vp_entry["interactive"] = interactive_meta
             vp_metrics[vp_lbl] = vp_entry
@@ -1876,6 +1978,19 @@ def _audit_url_with_playwright(
                 include_non_core=True,
             )
             findings.extend(dom_findings)
+            v03_findings = emit_v03_zero_golden_findings(
+                v03_zero,
+                target_label=target_label,
+                vp_lbl=vp_lbl,
+            )
+            findings.extend(v03_findings)
+            findings.extend(
+                emit_load_asset_errors(
+                    load_failed_snapshot,
+                    target_label=target_label,
+                    vp_lbl=vp_lbl,
+                )
+            )
             findings.extend(
                 _emit_rendered_debug_leaks(
                     dom.get("renderedDebugLeaks") or [],
@@ -1884,8 +1999,186 @@ def _audit_url_with_playwright(
                     vp_lbl=vp_lbl,
                 )
             )
-            findings.extend(_check_low_alpha_candidates(dom.get("lowAlphaCandidates") or [], target_label, vp_lbl))
-            findings.extend(_check_contrast_pairs(dom.get("contrastPairs") or [], target_label, vp_lbl))
+            alpha_findings = _check_low_alpha_candidates(dom.get("lowAlphaCandidates") or [], target_label, vp_lbl)
+            contrast_findings = _check_contrast_pairs(
+                dom.get("contrastPairs") or [],
+                target_label,
+                vp_lbl,
+                default_bg=light_canvas_rgb,
+            )
+            findings.extend(alpha_findings)
+            findings.extend(contrast_findings)
+
+            if check_dark:
+                light_sigs = {
+                    (f.rule, f.selector)
+                    for f in (dom_findings + v03_findings + alpha_findings + contrast_findings)
+                }
+                dark_lbl = f"{vp_lbl}@dark"
+                dark_ctx = browser.new_context(
+                    viewport={"width": vw, "height": vh},
+                    device_scale_factor=1,
+                    service_workers="block",
+                    color_scheme="dark",
+                )
+                dark_page = dark_ctx.new_page()
+                try:
+                    dark_page.emulate_media(color_scheme="dark")
+
+                    def _dark_route(route: Any) -> None:
+                        req = route.request
+                        r_url = req.url
+                        low_url = r_url.lower()
+                        if deny_all_non_file:
+                            if low_url.startswith(("data:", "blob:")):
+                                route.continue_()
+                                return
+                            if low_url.startswith("file://") and _is_allowed_file_url(r_url, allowed_file_root):
+                                route.continue_()
+                                return
+                            route.abort()
+                            return
+                        if low_url.startswith(("data:", "blob:")):
+                            route.continue_()
+                            return
+                        if not low_url.startswith(("http://", "https://")):
+                            route.abort()
+                            return
+                        if is_ephemeral_local and allowed_origin is not None and _is_same_origin(r_url, allowed_origin):
+                            route.continue_()
+                            return
+                        if _has_unsafe_url_syntax(r_url):
+                            route.abort()
+                            return
+                        if not allow_external and not (allowed_origin is not None and _is_same_origin(r_url, allowed_origin)):
+                            route.abort()
+                            return
+                        if block_private_hops and _is_private_or_local_url(r_url, fail_closed_dns=True):
+                            route.abort()
+                            return
+                        try:
+                            resp = route.fetch(max_redirects=0)
+                            cur_url = r_url
+                            cur_method = (req.method or "GET").upper()
+                            cur_headers = {
+                                k: v for k, v in (req.headers or {}).items()
+                                if k.lower() not in {"host", "content-length"}
+                            }
+                            cur_body: Any = req.post_data_buffer if cur_method not in {"GET", "HEAD"} else None
+                            hops = 0
+                            while resp.status in _REDIRECT_STATUSES:
+                                loc = (resp.headers.get("location") or "").strip()
+                                if not loc:
+                                    break
+                                next_url = urljoin(cur_url, loc)
+                                hop_block = block_private_hops or not _is_private_or_local_url(cur_url, fail_closed_dns=False)
+                                if not _is_valid_http_redirect(
+                                    next_url,
+                                    allow_external=allow_external,
+                                    allowed_origin=allowed_origin,
+                                    block_private_dest=hop_block,
+                                ):
+                                    resp.dispose()
+                                    route.abort()
+                                    return
+                                hops += 1
+                                if hops > _MAX_REDIRECT_HOPS:
+                                    resp.dispose()
+                                    route.abort()
+                                    return
+                                status_code = resp.status
+                                resp.dispose()
+                                if status_code == 303 or (status_code in (301, 302) and cur_method == "POST"):
+                                    cur_method = "GET"
+                                    cur_body = None
+                                    cur_headers = {k: v for k, v in cur_headers.items() if k.lower() != "content-type"}
+                                if not _is_same_origin(next_url, cur_url):
+                                    cur_headers = {k: v for k, v in cur_headers.items() if k.lower() not in _CROSS_ORIGIN_STRIP_HEADERS}
+                                resp = dark_ctx.request.fetch(
+                                    next_url,
+                                    method=cur_method,
+                                    headers=cur_headers,
+                                    data=cur_body,
+                                    max_redirects=0,
+                                )
+                                cur_url = next_url
+                            route.fulfill(response=resp)
+                            resp.dispose()
+                        except Exception:
+                            try:
+                                route.abort()
+                            except Exception:
+                                pass
+
+                    dark_ctx.route("**/*", _dark_route)
+                    dark_page.goto(nav_url, wait_until="domcontentloaded", timeout=20000)
+                    dark_page.evaluate("() => window.scrollTo(0, 0)")
+                    dark_page.evaluate("() => document.fonts ? document.fonts.ready : Promise.resolve()")
+                    dark_dom = dark_page.evaluate(
+                        _DOM_AUDIT_JS,
+                        {
+                            "cloakMinWords": int(cloak_min_words),
+                            "demotedTokens": dem_list,
+                            "checkMobile": vw <= 480,
+                            "checkRtl": True,
+                            "checkTable": True,
+                            "collectRenderedText": False,
+                        },
+                    )
+                    dark_v03 = dark_page.evaluate(_V03_ZERO_GOLDEN_JS, {"checkRtl": True}) or {}
+                    dark_canvas_rgb = resolve_canvas_default_bg(
+                        str(dark_v03.get("canvasColorScheme") or ""),
+                        prefer_dark=True,
+                    )
+                    if save_shots_dir is not None:
+                        dark_shot = save_shots_dir / f"{_safe_shot_stem(effective_shot_label)}_{vp_lbl}_dark.png"
+                        dark_page.screenshot(path=str(dark_shot), full_page=False, animations="disabled", timeout=20000)
+                        screenshots[f"{effective_shot_label}@{dark_lbl}"] = str(dark_shot)
+                    if isinstance(dark_dom, dict):
+                        d_all: list[Finding] = []
+                        d_all.extend(
+                            _emit_dom_core_findings(
+                                dark_dom,
+                                target_label=target_label,
+                                vp_lbl=dark_lbl,
+                                vw=vw,
+                                offline=offline,
+                                aborted_external=aborted_external,
+                                include_non_core=True,
+                            )
+                        )
+                        d_all.extend(
+                            emit_v03_zero_golden_findings(
+                                dark_v03,
+                                target_label=target_label,
+                                vp_lbl=dark_lbl,
+                            )
+                        )
+                        d_all.extend(
+                            _check_low_alpha_candidates(
+                                dark_dom.get("lowAlphaCandidates") or [],
+                                target_label,
+                                dark_lbl,
+                            )
+                        )
+                        d_all.extend(
+                            _check_contrast_pairs(
+                                dark_dom.get("contrastPairs") or [],
+                                target_label,
+                                dark_lbl,
+                                default_bg=dark_canvas_rgb,
+                            )
+                        )
+                        new_dark = [df for df in d_all if (df.rule, df.selector) not in light_sigs]
+                        findings.extend(new_dark)
+                        vp_metrics[dark_lbl] = {
+                            "vw": dark_dom.get("vw"),
+                            "scroll_w": dark_dom.get("scrollW"),
+                            "h_overflow_doc": bool(dark_dom.get("hOverflowDoc")),
+                            "new_findings": len(new_dark),
+                        }
+                finally:
+                    dark_ctx.close()
 
     seen_redir: set[tuple[str, str]] = set()
     for src, dst in blocked_redirects:
@@ -1959,9 +2252,17 @@ def check_page(
     interactive: bool = False,
     interactive_max_steps: int = 8,
     stress_rtl: bool = False,
+    diff_rtl: bool = False,
+    check_agent_stability: bool = False,
+    settle_ms: int = 1500,
+    check_interactions: bool = False,
+    check_dark: bool = False,
+    check_mobile: bool = False,
 ) -> CheckReport:
     """Audit a single local HTML file or an explicit http(s) URL across viewports."""
     vps = list(viewports) if viewports else list(DEFAULT_VIEWPORTS)
+    if check_mobile and (390, 844) not in vps:
+        vps.append((390, 844))
     vp_labels = [f"{w}x{h}" for w, h in vps]
     shots_dir = Path(save_shots_dir).resolve() if save_shots_dir else None
     report = CheckReport(targets=[], viewports=vp_labels)
@@ -2005,6 +2306,11 @@ def check_page(
                     interactive=interactive,
                     interactive_max_steps=interactive_max_steps,
                     stress_rtl=stress_rtl,
+                    diff_rtl=diff_rtl,
+                    check_agent_stability=check_agent_stability,
+                    settle_ms=settle_ms,
+                    check_interactions=check_interactions,
+                    check_dark=check_dark,
                     is_ephemeral_local=False,
                 )
             finally:
@@ -2094,6 +2400,11 @@ def check_page(
                     interactive=interactive,
                     interactive_max_steps=interactive_max_steps,
                     stress_rtl=stress_rtl,
+                    diff_rtl=diff_rtl,
+                    check_agent_stability=check_agent_stability,
+                    settle_ms=settle_ms,
+                    check_interactions=check_interactions,
+                    check_dark=check_dark,
                     is_ephemeral_local=False,
                 )
                 transport = "file_offline"
@@ -2118,6 +2429,11 @@ def check_page(
                         interactive=interactive,
                         interactive_max_steps=interactive_max_steps,
                         stress_rtl=stress_rtl,
+                        diff_rtl=diff_rtl,
+                        check_agent_stability=check_agent_stability,
+                        settle_ms=settle_ms,
+                        check_interactions=check_interactions,
+                        check_dark=check_dark,
                         is_ephemeral_local=True,
                     )
                 transport = "http_local"
@@ -2191,6 +2507,12 @@ def check_site(
     interactive: bool = False,
     interactive_max_steps: int = 8,
     stress_rtl: bool = False,
+    diff_rtl: bool = False,
+    check_agent_stability: bool = False,
+    settle_ms: int = 1500,
+    check_interactions: bool = False,
+    check_dark: bool = False,
+    check_mobile: bool = False,
 ) -> CheckReport:
     """Audit one or more HTML entry points in a local site directory over hardened loopback HTTP."""
     site_root = Path(root).resolve()
@@ -2198,6 +2520,8 @@ def check_site(
         raise NotADirectoryError(f"Site directory not found: {site_root}")
     entries = list(entry_paths) if entry_paths else ["index.html"]
     vps = list(viewports) if viewports else list(DEFAULT_VIEWPORTS)
+    if check_mobile and (390, 844) not in vps:
+        vps.append((390, 844))
     vp_labels = [f"{w}x{h}" for w, h in vps]
     shots_dir = Path(save_shots_dir).resolve() if save_shots_dir else None
     eff_allow_ext = False if offline else bool(allow_external)
@@ -2247,6 +2571,11 @@ def check_site(
                         interactive=interactive,
                         interactive_max_steps=interactive_max_steps,
                         stress_rtl=stress_rtl,
+                        diff_rtl=diff_rtl,
+                        check_agent_stability=check_agent_stability,
+                        settle_ms=settle_ms,
+                        check_interactions=check_interactions,
+                        check_dark=check_dark,
                         is_ephemeral_local=True,
                     )
                     if baseline_raw is not None:

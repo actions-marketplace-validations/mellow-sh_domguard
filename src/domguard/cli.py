@@ -197,6 +197,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--interactive", action="store_true", help="Opt-in click probe for tabs/dialogs/controls to catch modal traps and post-click defects.")
     p_check.add_argument("--interactive-max-steps", type=int, default=8, help="Max controls clicked when --interactive is set (default: 8, clamped 1..30).")
     p_check.add_argument("--stress-rtl", action="store_true", help="Opt-in realistic Arabic/mixed-LTR text stress pass (in-memory only, restored afterward).")
+    p_check.add_argument("--diff-rtl", action="store_true", help="Opt-in LTR-vs-RTL geometric mirroring differential check (restored afterward).")
+    p_check.add_argument("--check-agent-stability", action="store_true", help="Opt-in post-idle target drift, occlusion, and detachment probe.")
+    p_check.add_argument("--settle-ms", type=int, default=1500, help="Post-idle wait in ms for --check-agent-stability (default: 1500, range: 0..10000).")
+    p_check.add_argument("--check-interactions", action="store_true", help="Opt-in guarded post-interaction accessibility and contrast probe (max 12 steps).")
+    p_check.add_argument("--check-dark", action="store_true", help="Opt-in dark-mode media emulation pass across viewports.")
+    p_check.add_argument("--check-mobile", action="store_true", help="Include 390x844 mobile viewport overflow and contrast pass.")
     p_check.add_argument("--save-shots", default=None, help="Directory to save viewport PNG screenshots.")
     p_check.add_argument("--format", choices=["text", "json", "github"], default="text", help="Output format (default: text).")
     p_check.add_argument("--strict", action="store_true", help="Fail with exit code 1 on warnings too.")
@@ -268,6 +274,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         _emit_error("INVALID_ARGUMENT", "--cloak-min-words must be >= 1", str(args.cloak_min_words), "Pass a positive integer threshold such as --cloak-min-words 40.")
         return 2
 
+    if not (0 <= args.settle_ms <= 10000):
+        _emit_error("INVALID_ARGUMENT", "--settle-ms must be in 0..10000", str(args.settle_ms), "Pass a millisecond value between 0 and 10000.")
+        return 2
+
     target = args.target
     parsed = urlsplit(target)
     is_url = parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
@@ -288,6 +298,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 interactive=bool(args.interactive),
                 interactive_max_steps=interactive_steps,
                 stress_rtl=bool(args.stress_rtl),
+                diff_rtl=bool(args.diff_rtl),
+                check_agent_stability=bool(args.check_agent_stability),
+                settle_ms=int(args.settle_ms),
+                check_interactions=bool(args.check_interactions),
+                check_dark=bool(args.check_dark),
+                check_mobile=bool(args.check_mobile),
             )
         else:
             if args.entry:
@@ -304,6 +320,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 interactive=bool(args.interactive),
                 interactive_max_steps=interactive_steps,
                 stress_rtl=bool(args.stress_rtl),
+                diff_rtl=bool(args.diff_rtl),
+                check_agent_stability=bool(args.check_agent_stability),
+                settle_ms=int(args.settle_ms),
+                check_interactions=bool(args.check_interactions),
+                check_dark=bool(args.check_dark),
+                check_mobile=bool(args.check_mobile),
             )
     except (FileNotFoundError, NotADirectoryError) as exc:
         _emit_error("FILE_NOT_FOUND", str(exc), target, "Verify the file or directory path exists and check any --entry or --baseline flags.")
