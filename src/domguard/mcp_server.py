@@ -55,6 +55,13 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "interactive": {"type": "boolean", "default": False, "description": "Opt-in click probe for tabs, disclosures, and modals."},
                 "interactive_max_steps": {"type": "integer", "default": 8, "minimum": 1, "maximum": 30, "description": "Max controls clicked when interactive=true."},
                 "stress_rtl": {"type": "boolean", "default": False, "description": "Opt-in realistic Arabic/mixed-LTR text stress pass (in-memory only, restored afterward)."},
+                "diff_rtl": {"type": "boolean", "default": False, "description": "Opt-in LTR-vs-RTL geometric mirroring differential check (restored afterward)."},
+                "check_agent_stability": {"type": "boolean", "default": False, "description": "Opt-in post-idle target drift, occlusion, and detachment probe."},
+                "settle_ms": {"type": "integer", "default": 1500, "minimum": 0, "maximum": 10000, "description": "Post-idle wait in ms for check_agent_stability (0..10000)."},
+                "check_interactions": {"type": "boolean", "default": False, "description": "Opt-in guarded post-interaction accessibility and contrast probe (max 12 steps)."},
+                "check_dark": {"type": "boolean", "default": False, "description": "Opt-in dark-mode media emulation pass across viewports."},
+                "check_mobile": {"type": "boolean", "default": False, "description": "Include 390x844 mobile viewport overflow and contrast pass."},
+                "sweep_widths": {"type": "boolean", "default": False, "description": "Opt-in single-load critical viewport width and @media breakpoint overflow sweep."},
                 "strict": {"type": "boolean", "default": False},
             },
             "required": ["target"],
@@ -164,6 +171,13 @@ def _call_tool(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         shots = _parse_opt_str(args.get("save_shots_dir"), "save_shots_dir")
         interactive = _parse_bool(args.get("interactive"), "interactive", default=False)
         stress_rtl = _parse_bool(args.get("stress_rtl"), "stress_rtl", default=False)
+        diff_rtl = _parse_bool(args.get("diff_rtl"), "diff_rtl", default=False)
+        check_agent_stability = _parse_bool(args.get("check_agent_stability"), "check_agent_stability", default=False)
+        settle_ms = _parse_int(args.get("settle_ms"), "settle_ms", default=1500, min_val=0, max_val=10000)
+        check_interactions = _parse_bool(args.get("check_interactions"), "check_interactions", default=False)
+        check_dark = _parse_bool(args.get("check_dark"), "check_dark", default=False)
+        check_mobile = _parse_bool(args.get("check_mobile"), "check_mobile", default=False)
+        sweep_widths = _parse_bool(args.get("sweep_widths"), "sweep_widths", default=False)
         interactive_max_steps = _parse_int(
             args.get("interactive_max_steps"),
             "interactive_max_steps",
@@ -191,6 +205,13 @@ def _call_tool(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 interactive=interactive,
                 interactive_max_steps=interactive_max_steps,
                 stress_rtl=stress_rtl,
+                diff_rtl=diff_rtl,
+                check_agent_stability=check_agent_stability,
+                settle_ms=settle_ms,
+                check_interactions=check_interactions,
+                check_dark=check_dark,
+                check_mobile=check_mobile,
+                sweep_widths=sweep_widths,
             )
         else:
             if entry_paths:
@@ -207,6 +228,13 @@ def _call_tool(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 interactive=interactive,
                 interactive_max_steps=interactive_max_steps,
                 stress_rtl=stress_rtl,
+                diff_rtl=diff_rtl,
+                check_agent_stability=check_agent_stability,
+                settle_ms=settle_ms,
+                check_interactions=check_interactions,
+                check_dark=check_dark,
+                check_mobile=check_mobile,
+                sweep_widths=sweep_widths,
             )
         return rep.to_dict(strict=strict), False
 

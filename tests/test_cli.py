@@ -29,7 +29,7 @@ def _run_cli(*args: str, env_extra: dict[str, str] | None = None) -> subprocess.
 def test_cli_version_and_missing_file_fault_anatomy() -> None:
     ver = _run_cli("--version")
     assert ver.returncode == 0
-    assert ver.stdout.strip() == "domguard 0.2.2"
+    assert ver.stdout.strip() == "domguard 0.3.1"
     assert ver.stderr == ""
 
     miss = _run_cli("check", "does-not-exist-12345.html")
@@ -192,3 +192,51 @@ def test_cli_stress_rtl_opt_in(tmp_path: Path) -> None:
     data_on = json.loads(res_on.stdout)
     assert data_on["ok"] is False
     assert any(f["rule"] == "STRESS_RTL" for f in data_on["findings"]), data_on["findings"]
+
+
+def test_cli_v03_flags_and_settle_ms_bounds(tmp_path: Path) -> None:
+    bad_settle = _run_cli("check", str(EXAMPLES_DIR / "baseline.html"), "--settle-ms", "-1")
+    assert bad_settle.returncode == 2
+    assert "INVALID_ARGUMENT" in bad_settle.stderr
+
+    bad_settle_hi = _run_cli("check", str(EXAMPLES_DIR / "baseline.html"), "--settle-ms", "20000")
+    assert bad_settle_hi.returncode == 2
+    assert "INVALID_ARGUMENT" in bad_settle_hi.stderr
+
+    clean_file = tmp_path / "clean_v03.html"
+    clean_file.write_text(
+        """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><style>
+          :root { color-scheme: light dark; --bg: #fff; --fg: #0f172a; --accent: #0f766e; }
+          @media (prefers-color-scheme: dark) { :root { --bg: #0f172a; --fg: #f8fafc; --accent: #2dd4bf; } }
+          * { box-sizing: border-box; }
+          body { margin: 0; padding: 20px; background: var(--bg); color: var(--fg); font-family: system-ui, sans-serif; }
+          .note { border-inline-start: 3px solid var(--accent); padding-block: 10px; padding-inline-start: 14px; padding-inline-end: 10px; }
+        </style></head><body><h1>Clean v0.3.0</h1><p class="note">Logical CSS stays symmetric.</p></body></html>""",
+        encoding="utf-8",
+    )
+    res_ok = _run_cli(
+        "check",
+        str(clean_file),
+        "--viewports",
+        "1440x900",
+        "--diff-rtl",
+        "--check-agent-stability",
+        "--settle-ms",
+        "150",
+        "--check-interactions",
+        "--check-dark",
+        "--check-mobile",
+        "--sweep-widths",
+        "--format",
+        "json",
+    )
+    assert res_ok.returncode == 0, res_ok.stdout
+    data = json.loads(res_ok.stdout)
+    assert "390x844" in data["viewports"]
+    vp_meta = data["metrics"]["clean_v03.html"]["viewports"]["1440x900"]
+    assert "diff_rtl" in vp_meta
+    assert "agent_stability" in vp_meta
+    assert "sweep_widths" in vp_meta
+    assert vp_meta["sweep_widths"]["reloads"] == 0
+    assert "check_interactions" in vp_meta
+    assert "1440x900@dark" in data["metrics"]["clean_v03.html"]["viewports"]

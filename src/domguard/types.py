@@ -43,6 +43,13 @@ class CheckOptions:
     interactive: bool = False
     interactive_max_steps: int = 8
     stress_rtl: bool = False
+    diff_rtl: bool = False
+    check_agent_stability: bool = False
+    settle_ms: int = 1500
+    check_interactions: bool = False
+    check_dark: bool = False
+    check_mobile: bool = False
+    sweep_widths: bool = False
 
 
 @dataclass

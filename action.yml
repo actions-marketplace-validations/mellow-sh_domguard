@@ -43,6 +43,34 @@ inputs:
     description: "Run opt-in in-memory Arabic and mixed-LTR text stress pass (restored afterward)."
     required: false
     default: "false"
+  diff-rtl:
+    description: "Run opt-in LTR-vs-RTL geometric mirroring differential check (restored afterward)."
+    required: false
+    default: "false"
+  check-agent-stability:
+    description: "Run opt-in post-idle target drift, occlusion, and detachment probe."
+    required: false
+    default: "false"
+  settle-ms:
+    description: "Post-idle wait in ms for check-agent-stability (0..10000)."
+    required: false
+    default: "1500"
+  check-interactions:
+    description: "Run opt-in guarded post-interaction accessibility and contrast probe."
+    required: false
+    default: "false"
+  check-dark:
+    description: "Run opt-in dark-mode media emulation pass across viewports."
+    required: false
+    default: "false"
+  check-mobile:
+    description: "Include 390x844 mobile viewport overflow and contrast pass."
+    required: false
+    default: "false"
+  sweep-widths:
+    description: "Run opt-in single-load critical viewport width and @media breakpoint overflow sweep."
+    required: false
+    default: "false"
   save-shots:
     description: "Optional directory to save viewport PNG screenshots (uploaded on failure when set)."
     required: false
@@ -52,9 +80,9 @@ inputs:
     required: false
     default: "3.12"
   version:
-    description: "domguard package version or git ref to install (e.g. v0.2.2, main)."
+    description: "domguard package version or git ref to install (e.g. v0.3.1, main)."
     required: false
-    default: "v0.2.2"
+    default: "v0.3.1"
 
 runs:
   using: "composite"
@@ -120,6 +148,13 @@ runs:
         DG_STRICT: ${{ inputs.strict }}
         DG_INTERACTIVE: ${{ inputs.interactive }}
         DG_STRESS_RTL: ${{ inputs.stress-rtl }}
+        DG_DIFF_RTL: ${{ inputs.diff-rtl }}
+        DG_CHECK_AGENT_STABILITY: ${{ inputs.check-agent-stability }}
+        DG_SETTLE_MS: ${{ inputs.settle-ms }}
+        DG_CHECK_INTERACTIONS: ${{ inputs.check-interactions }}
+        DG_CHECK_DARK: ${{ inputs.check-dark }}
+        DG_CHECK_MOBILE: ${{ inputs.check-mobile }}
+        DG_SWEEP_WIDTHS: ${{ inputs.sweep-widths }}
         DG_SAVE_SHOTS: ${{ inputs.save-shots }}
       run: |
         set -euo pipefail
@@ -153,6 +188,24 @@ runs:
         fi
         if [ "${DG_STRESS_RTL}" = "true" ]; then
           ARGS+=(--stress-rtl)
+        fi
+        if [ "${DG_DIFF_RTL}" = "true" ]; then
+          ARGS+=(--diff-rtl)
+        fi
+        if [ "${DG_CHECK_AGENT_STABILITY}" = "true" ]; then
+          ARGS+=(--check-agent-stability --settle-ms "${DG_SETTLE_MS}")
+        fi
+        if [ "${DG_CHECK_INTERACTIONS}" = "true" ]; then
+          ARGS+=(--check-interactions)
+        fi
+        if [ "${DG_CHECK_DARK}" = "true" ]; then
+          ARGS+=(--check-dark)
+        fi
+        if [ "${DG_CHECK_MOBILE}" = "true" ]; then
+          ARGS+=(--check-mobile)
+        fi
+        if [ "${DG_SWEEP_WIDTHS}" = "true" ]; then
+          ARGS+=(--sweep-widths)
         fi
         if [ -n "${DG_SAVE_SHOTS}" ]; then
           ARGS+=(--save-shots "${DG_SAVE_SHOTS}")
