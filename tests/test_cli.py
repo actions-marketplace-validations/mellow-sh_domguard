@@ -29,7 +29,7 @@ def _run_cli(*args: str, env_extra: dict[str, str] | None = None) -> subprocess.
 def test_cli_version_and_missing_file_fault_anatomy() -> None:
     ver = _run_cli("--version")
     assert ver.returncode == 0
-    assert ver.stdout.strip() == "domguard 0.3.0"
+    assert ver.stdout.strip() == "domguard 0.3.1"
     assert ver.stderr == ""
 
     miss = _run_cli("check", "does-not-exist-12345.html")
@@ -226,6 +226,7 @@ def test_cli_v03_flags_and_settle_ms_bounds(tmp_path: Path) -> None:
         "--check-interactions",
         "--check-dark",
         "--check-mobile",
+        "--sweep-widths",
         "--format",
         "json",
     )
@@ -235,5 +236,7 @@ def test_cli_v03_flags_and_settle_ms_bounds(tmp_path: Path) -> None:
     vp_meta = data["metrics"]["clean_v03.html"]["viewports"]["1440x900"]
     assert "diff_rtl" in vp_meta
     assert "agent_stability" in vp_meta
+    assert "sweep_widths" in vp_meta
+    assert vp_meta["sweep_widths"]["reloads"] == 0
     assert "check_interactions" in vp_meta
     assert "1440x900@dark" in data["metrics"]["clean_v03.html"]["viewports"]

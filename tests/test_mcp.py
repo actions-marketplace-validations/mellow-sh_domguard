@@ -141,6 +141,7 @@ def test_mcp_strict_bool_and_int_validation() -> None:
         {"target": "index.html", "check_interactions": "true"},
         {"target": "index.html", "check_dark": "yes"},
         {"target": "index.html", "check_mobile": 0},
+        {"target": "index.html", "sweep_widths": "true"},
         {"target": "index.html", "offline": 1},
         {"target": "index.html", "cloak_min_words": -1},
         {"target": "index.html", "viewports": [[True, 900]]},

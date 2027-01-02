@@ -49,6 +49,7 @@ class CheckOptions:
     check_interactions: bool = False
     check_dark: bool = False
     check_mobile: bool = False
+    sweep_widths: bool = False
 
 
 @dataclass

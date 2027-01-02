@@ -203,6 +203,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--check-interactions", action="store_true", help="Opt-in guarded post-interaction accessibility and contrast probe (max 12 steps).")
     p_check.add_argument("--check-dark", action="store_true", help="Opt-in dark-mode media emulation pass across viewports.")
     p_check.add_argument("--check-mobile", action="store_true", help="Include 390x844 mobile viewport overflow and contrast pass.")
+    p_check.add_argument("--sweep-widths", action="store_true", help="Opt-in single-load critical viewport width and @media breakpoint overflow sweep.")
     p_check.add_argument("--save-shots", default=None, help="Directory to save viewport PNG screenshots.")
     p_check.add_argument("--format", choices=["text", "json", "github"], default="text", help="Output format (default: text).")
     p_check.add_argument("--strict", action="store_true", help="Fail with exit code 1 on warnings too.")
@@ -304,6 +305,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 check_interactions=bool(args.check_interactions),
                 check_dark=bool(args.check_dark),
                 check_mobile=bool(args.check_mobile),
+                sweep_widths=bool(args.sweep_widths),
             )
         else:
             if args.entry:
@@ -326,6 +328,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 check_interactions=bool(args.check_interactions),
                 check_dark=bool(args.check_dark),
                 check_mobile=bool(args.check_mobile),
+                sweep_widths=bool(args.sweep_widths),
             )
     except (FileNotFoundError, NotADirectoryError) as exc:
         _emit_error("FILE_NOT_FOUND", str(exc), target, "Verify the file or directory path exists and check any --entry or --baseline flags.")

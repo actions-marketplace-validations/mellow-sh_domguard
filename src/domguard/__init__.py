@@ -14,7 +14,7 @@ from domguard.physics import check_page, check_site
 from domguard.static_checks import check_debug_token_leaks
 from domguard.types import CheckOptions, CheckReport, DEFAULT_VIEWPORTS, Finding, Viewport
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = [
     "__version__",

@@ -67,6 +67,10 @@ inputs:
     description: "Include 390x844 mobile viewport overflow and contrast pass."
     required: false
     default: "false"
+  sweep-widths:
+    description: "Run opt-in single-load critical viewport width and @media breakpoint overflow sweep."
+    required: false
+    default: "false"
   save-shots:
     description: "Optional directory to save viewport PNG screenshots (uploaded on failure when set)."
     required: false
@@ -76,9 +80,9 @@ inputs:
     required: false
     default: "3.12"
   version:
-    description: "domguard package version or git ref to install (e.g. v0.3.0, main)."
+    description: "domguard package version or git ref to install (e.g. v0.3.1, main)."
     required: false
-    default: "v0.3.0"
+    default: "v0.3.1"
 
 runs:
   using: "composite"
@@ -150,6 +154,7 @@ runs:
         DG_CHECK_INTERACTIONS: ${{ inputs.check-interactions }}
         DG_CHECK_DARK: ${{ inputs.check-dark }}
         DG_CHECK_MOBILE: ${{ inputs.check-mobile }}
+        DG_SWEEP_WIDTHS: ${{ inputs.sweep-widths }}
         DG_SAVE_SHOTS: ${{ inputs.save-shots }}
       run: |
         set -euo pipefail
@@ -198,6 +203,9 @@ runs:
         fi
         if [ "${DG_CHECK_MOBILE}" = "true" ]; then
           ARGS+=(--check-mobile)
+        fi
+        if [ "${DG_SWEEP_WIDTHS}" = "true" ]; then
+          ARGS+=(--sweep-widths)
         fi
         if [ -n "${DG_SAVE_SHOTS}" ]; then
           ARGS+=(--save-shots "${DG_SAVE_SHOTS}")

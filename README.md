@@ -15,15 +15,15 @@ This tool loads each page in Chromium at desktop, tablet, and phone viewports (`
 Requires Python 3.11 or newer.
 
 ```sh
-uv tool install git+https://github.com/mellow-sh/domguard.git@v0.3.0
+uv tool install git+https://github.com/mellow-sh/domguard.git@v0.3.1
 domguard install-browsers
 ```
 
 Or run it directly without installing globally:
 
 ```sh
-uvx --from git+https://github.com/mellow-sh/domguard.git@v0.3.0 domguard install-browsers
-uvx --from git+https://github.com/mellow-sh/domguard.git@v0.3.0 domguard check ./dist
+uvx --from git+https://github.com/mellow-sh/domguard.git@v0.3.1 domguard install-browsers
+uvx --from git+https://github.com/mellow-sh/domguard.git@v0.3.1 domguard check ./dist
 ```
 
 To work on this repo locally:
@@ -64,8 +64,8 @@ domguard check ./dist --interactive --interactive-max-steps 8
 # Opt-in realistic Arabic and mixed-LTR text stress pass (in-memory only, restored afterward)
 domguard check ./dist --stress-rtl
 
-# Opt-in LTR-vs-RTL mirroring differential check, post-idle stability, and guarded interaction checks
-domguard check ./dist --diff-rtl --check-agent-stability --settle-ms 1500 --check-interactions --check-dark --check-mobile
+# Opt-in LTR-vs-RTL mirroring differential check, post-idle stability, width sweep, and guarded interaction checks
+domguard check ./dist --diff-rtl --check-agent-stability --settle-ms 1500 --sweep-widths --check-interactions --check-dark --check-mobile
 
 # Live HTTP or HTTPS URL (external assets load normally unless --offline is set)
 domguard check https://example.com --viewports 1440x900,390x844
@@ -86,6 +86,9 @@ domguard diff docs/old.md docs/new.md --require "SLA-24h"
 | `WCAG_CONTRAST_FAIL` | error | Alpha-composited sRGB contrast falls below 4.5:1 for normal text or 3.0:1 for large text. Parses `rgb()`, `rgba()`, `hsl()`, `oklch()`, `lab()`, and `color()`. |
 | `BROKEN_IMAGE` | error | Visible `<img>` finished loading with `naturalWidth === 0`. Skips external images blocked by local isolation. |
 | `IMAGE_ASPECT_DISTORTED` | warn | Visible `<img>` (`object-fit` unset/`fill`) distorts natural aspect ratio by more than 18%. |
+| `IMAGE_ASPECT_DISTORTION` | warn | Visible `<img>` without `object-fit: cover`, `contain`, `none`, or `scale-down` exceeds `|natRatio - rendRatio| / natRatio > 0.15`. |
+| `FLEX_MIN_WIDTH_CRUSH` | warn | Short flex-row item (`<= 24` chars) wraps vertically above `3.5x` line-height because it lacks `min-width: 0` or sufficient space. |
+| `VIEWPORT_BREAKPOINT_OVERFLOW` | error | Opt-in `--sweep-widths`: single-load sweep across `(320, 480, 768, 1024, 1280, 1600, 1920)` plus `@media` edges and bisection reports overflowing width ranges `[w_lo, w_hi]`. |
 | `MOBILE_LAYOUT_SHIFT_CLS` | error / warn | Mobile (`vw <= 480`) Cumulative Layout Shift exceeds `0.25` (error) or `0.10` (warn). |
 | `MOBILE_TAP_TARGET_SMALL` | warn | Interactive mobile control is smaller than `24x24px` (WCAG 2.2 AA SC 2.5.8; inline prose links exempt). |
 | `MOBILE_TAP_TARGET_OVERLAP` | error | Two non-nested mobile tap targets overlap by more than `4x4px`. |
@@ -103,12 +106,13 @@ domguard diff docs/old.md docs/new.md --require "SLA-24h"
 | `RTL_VIEWPORT_CLIP` | error | Visible `position: fixed` or `absolute` element narrower than 90% of viewport clips outside the left or right edge in RTL documents. |
 | `RTL_DIFF_MIRROR_MISMATCH` | error | Opt-in `--diff-rtl`: element fails 1-to-1 LTR-vs-RTL horizontal mirroring by more than `2px`. |
 | `AGENT_TARGET_DRIFT` | error | Opt-in `--check-agent-stability`: interactive element moves after `--settle-ms` so its original center falls outside its bounds. |
-| `AGENT_TARGET_OCCLUDED` | error | Opt-in `--check-agent-stability`: interactive element shifts less than `2px` but `elementFromPoint()` hits an unrelated overlay at its center. |
+| `AGENT_TARGET_OCCLUDED` | error | Opt-in `--check-agent-stability`: interactive element shifts less than `2px` but `elementsFromPoint()` across center and inset corners, or a visible `pointer-events: none` overlay painted above it (`opacity > 0.15`), covers the target. |
 | `AGENT_TARGET_DETACHED` | error | Opt-in `--check-agent-stability`: interactive element disconnects, becomes hidden, or collapses below `2x2px` after `--settle-ms`. |
 | `LABEL_IN_NAME` | error | Opt-in `--check-interactions`: visible button or link text is missing from its `aria-label` (WCAG 2.5.3). |
 | `SCROLL_REGION_NO_TABINDEX` | error | Opt-in `--check-interactions`: vertically scrollable region lacks `tabindex >= 0` or a focusable descendant (WCAG 2.1.1). |
 | `TARGET_SIZE_SMALL` | warn | Opt-in `--check-interactions`: interactive control is smaller than `24x24px` without spacing clearance (WCAG 2.5.8). |
 | `INTERACTIVE_DIALOG_ESCAPE_TRAP` | warn | Opt-in `--check-interactions`: dialog opened by a safe trigger stays open after pressing `Escape`. |
+| `SILENT_DEAD_INTERACTION` | warn | Opt-in `--check-interactions`: safe control click produces no DOM mutation, aria/state change, URL/hash change, scroll/focus shift, or GET request. |
 | `STUCK_OPACITY_ZERO` | error | Visible-height content container stays at `opacity: 0` with no running animation and no modal or disclosure trigger. |
 | `BROKEN_ASSET_REQUEST` | error | Non-favicon asset returns HTTP `>= 400` during page load. |
 | `STRESS_RTL` | error / warn | Opt-in `--stress-rtl`: overflow, clip, overlap, or truncation introduced only when visible RTL slots receive long mixed Arabic/LTR text. |
@@ -166,7 +170,7 @@ The CLI also includes a stdio JSON-RPC 2.0 server with two tools: `domguard_chec
 ## GitHub Action
 
 ```yaml
-- uses: mellow-sh/domguard@v0.3.0
+- uses: mellow-sh/domguard@v0.3.1
   with:
     target: ./dist
     viewports: 1440x900,1024x768,390x844
@@ -177,6 +181,7 @@ The CLI also includes a stdio JSON-RPC 2.0 server with two tools: `domguard_chec
     check-interactions: "false"
     check-dark: "false"
     check-mobile: "false"
+    sweep-widths: "false"
     save-shots: .domguard-shots
 ```
 
@@ -199,8 +204,9 @@ If a run fails with screenshot output enabled, the action uploads the rendered P
 | `check-interactions` | `"false"` | Run opt-in guarded post-interaction accessibility and contrast probe. |
 | `check-dark` | `"false"` | Run opt-in dark-mode media emulation pass across viewports. |
 | `check-mobile` | `"false"` | Include `390x844` mobile viewport overflow and contrast pass. |
+| `sweep-widths` | `"false"` | Run opt-in single-load critical viewport width and `@media` breakpoint overflow sweep. |
 | `save-shots` | `""` | Optional directory to save viewport PNG screenshots. |
-| `version` | `v0.3.0` | `domguard` version or git ref to install. |
+| `version` | `v0.3.1` | `domguard` version or git ref to install. |
 
 ## Python API
 

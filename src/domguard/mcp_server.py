@@ -61,6 +61,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "check_interactions": {"type": "boolean", "default": False, "description": "Opt-in guarded post-interaction accessibility and contrast probe (max 12 steps)."},
                 "check_dark": {"type": "boolean", "default": False, "description": "Opt-in dark-mode media emulation pass across viewports."},
                 "check_mobile": {"type": "boolean", "default": False, "description": "Include 390x844 mobile viewport overflow and contrast pass."},
+                "sweep_widths": {"type": "boolean", "default": False, "description": "Opt-in single-load critical viewport width and @media breakpoint overflow sweep."},
                 "strict": {"type": "boolean", "default": False},
             },
             "required": ["target"],
@@ -176,6 +177,7 @@ def _call_tool(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         check_interactions = _parse_bool(args.get("check_interactions"), "check_interactions", default=False)
         check_dark = _parse_bool(args.get("check_dark"), "check_dark", default=False)
         check_mobile = _parse_bool(args.get("check_mobile"), "check_mobile", default=False)
+        sweep_widths = _parse_bool(args.get("sweep_widths"), "sweep_widths", default=False)
         interactive_max_steps = _parse_int(
             args.get("interactive_max_steps"),
             "interactive_max_steps",
@@ -209,6 +211,7 @@ def _call_tool(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 check_interactions=check_interactions,
                 check_dark=check_dark,
                 check_mobile=check_mobile,
+                sweep_widths=sweep_widths,
             )
         else:
             if entry_paths:
@@ -231,6 +234,7 @@ def _call_tool(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 check_interactions=check_interactions,
                 check_dark=check_dark,
                 check_mobile=check_mobile,
+                sweep_widths=sweep_widths,
             )
         return rep.to_dict(strict=strict), False
 

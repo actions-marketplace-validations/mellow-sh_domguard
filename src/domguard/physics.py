@@ -36,6 +36,7 @@ from domguard.v03_checks import (
     run_agent_stability_probe,
     run_diff_rtl_probe,
     run_safe_interactions_probe,
+    run_sweep_widths_probe,
 )
 from domguard.facts import (
     detect_demoted_from_rendered,
@@ -1390,6 +1391,7 @@ def _audit_url_with_playwright(
     settle_ms: int = 1500,
     check_interactions: bool = False,
     check_dark: bool = False,
+    sweep_widths: bool = False,
     is_ephemeral_local: bool = False,
 ) -> tuple[list[Finding], dict[str, str], dict[str, Any], str, str, str]:
     findings: list[Finding] = []
@@ -1712,6 +1714,7 @@ def _audit_url_with_playwright(
         stress_rtl_meta: dict[str, Any] | None = None
         diff_rtl_meta: dict[str, Any] | None = None
         stability_meta: dict[str, Any] | None = None
+        sweep_widths_meta: dict[str, Any] | None = None
         safe_interactions_meta: dict[str, Any] | None = None
         light_canvas_rgb = DEFAULT_CANVAS_LIGHT_RGB
         try:
@@ -1872,6 +1875,14 @@ def _audit_url_with_playwright(
                         settle_ms=settle_ms,
                     )
                     findings.extend(stab_findings)
+                if sweep_widths and vp_idx == 0 and isinstance(dom, dict):
+                    sw_findings, sweep_widths_meta = run_sweep_widths_probe(
+                        page,
+                        target_label=target_label,
+                        base_vw=vw,
+                        base_vh=vh,
+                    )
+                    findings.extend(sw_findings)
                 if check_interactions and isinstance(dom, dict):
                     safe_int_findings, safe_interactions_meta = run_safe_interactions_probe(
                         page,
@@ -1962,6 +1973,8 @@ def _audit_url_with_playwright(
                 vp_entry["diff_rtl"] = diff_rtl_meta
             if stability_meta is not None:
                 vp_entry["agent_stability"] = stability_meta
+            if sweep_widths_meta is not None:
+                vp_entry["sweep_widths"] = sweep_widths_meta
             if safe_interactions_meta is not None:
                 vp_entry["check_interactions"] = safe_interactions_meta
             if interactive_meta is not None:
@@ -2258,6 +2271,7 @@ def check_page(
     check_interactions: bool = False,
     check_dark: bool = False,
     check_mobile: bool = False,
+    sweep_widths: bool = False,
 ) -> CheckReport:
     """Audit a single local HTML file or an explicit http(s) URL across viewports."""
     vps = list(viewports) if viewports else list(DEFAULT_VIEWPORTS)
@@ -2311,6 +2325,7 @@ def check_page(
                     settle_ms=settle_ms,
                     check_interactions=check_interactions,
                     check_dark=check_dark,
+                    sweep_widths=sweep_widths,
                     is_ephemeral_local=False,
                 )
             finally:
@@ -2405,6 +2420,7 @@ def check_page(
                     settle_ms=settle_ms,
                     check_interactions=check_interactions,
                     check_dark=check_dark,
+                    sweep_widths=sweep_widths,
                     is_ephemeral_local=False,
                 )
                 transport = "file_offline"
@@ -2434,6 +2450,7 @@ def check_page(
                         settle_ms=settle_ms,
                         check_interactions=check_interactions,
                         check_dark=check_dark,
+                        sweep_widths=sweep_widths,
                         is_ephemeral_local=True,
                     )
                 transport = "http_local"
@@ -2513,6 +2530,7 @@ def check_site(
     check_interactions: bool = False,
     check_dark: bool = False,
     check_mobile: bool = False,
+    sweep_widths: bool = False,
 ) -> CheckReport:
     """Audit one or more HTML entry points in a local site directory over hardened loopback HTTP."""
     site_root = Path(root).resolve()
@@ -2576,6 +2594,7 @@ def check_site(
                         settle_ms=settle_ms,
                         check_interactions=check_interactions,
                         check_dark=check_dark,
+                        sweep_widths=sweep_widths,
                         is_ephemeral_local=True,
                     )
                     if baseline_raw is not None:
